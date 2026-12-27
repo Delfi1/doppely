@@ -1,0 +1,88 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - '*'
+
+env:
+  use_git_lfs: false
+  bin_file: out.zip
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+
+    steps:
+      - uses: olegtarasov/get-tag@v2.1.2
+        id: get_version
+      - uses: actions/checkout@v4
+        with:
+          lfs: ${{ env.use_git_lfs }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt, clippy
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Build UI
+        working-directory: ui
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build:prod
+
+      # Stage 3.9: the same checks as tools/local.py quick, with the committed Cargo.lock.
+      - name: Check
+        timeout-minutes: 60
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --bin client --features client
+          cargo clippy --locked --bin server --features server
+          cargo test --locked --lib --features server
+          cargo test --locked --bin server --features server
+          cargo test --locked --bin client --features client
+
+      - name: Build
+        run: |
+          cargo build --locked --bin client --features client --profile production --target x86_64-pc-windows-msvc
+          cargo build --locked --bin server --features server --profile production --target x86_64-pc-windows-msvc
+
+      - name: Prepare package
+        run: |
+          mkdir out
+          cp target/x86_64-pc-windows-msvc/production/client.exe out/
+          cp target/x86_64-pc-windows-msvc/production/server.exe out/
+          mkdir assets -ea 0
+          cp -r assets out/
+          # Клиент загружает React-бандл из ui/dist относительно exe.
+          mkdir out/ui -ea 0
+          cp -r ui/dist out/ui/
+
+      - name: Package as a zip
+        run: |
+          Compress-Archive -Path out/* -DestinationPath ${{ env.bin_file }}
+
+      - name: Upload binaries to artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          path: ${{ env.bin_file }}
+          name: windows
+          retention-days: 1
+
+      - name: Upload binaries to release
+        uses: svenstaro/upload-release-action@v2
+        with:
+          repo_token: ${{ secrets.GITHUB_TOKEN }}
+          file: ${{ env.bin_file }}
+          asset_name: doppely-${{ steps.get_version.outputs.version }}.zip
+          tag: ${{ github.ref }}
+          overwrite: true

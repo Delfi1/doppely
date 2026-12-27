@@ -1,0 +1,154 @@
+{
+  "tasks": [
+    {
+      "kind": "deliver_item",
+      "category": "regular",
+      "difficulty": 0,
+      "points": { "min": 5, "max": 15 },
+      "room": null,
+      "counts_toward_quota": true
+    },
+    {
+      "kind": "move_large_object",
+      "category": "regular",
+      "difficulty": 0,
+      "points": { "min": 15, "max": 20 },
+      "room": null,
+      "counts_toward_quota": true
+    },
+    {
+      "kind": "record_doppelganger_activity",
+      "category": "regular",
+      "difficulty": 1,
+      "points": { "min": 10, "max": 15 },
+      "room": null,
+      "counts_toward_quota": true
+    },
+    {
+      "kind": "record_doppelganger_before_escape",
+      "category": "regular",
+      "difficulty": 1,
+      "points": { "min": 5, "max": 10 },
+      "room": "containment",
+      "counts_toward_quota": true
+    },
+    {
+      "kind": "configure_communications",
+      "category": "regular",
+      "difficulty": 1,
+      "points": { "min": 5, "max": 10 },
+      "room": "communications_room",
+      "counts_toward_quota": true
+    },
+    {
+      "kind": "check_security_cameras",
+      "category": "regular",
+      "difficulty": 1,
+      "points": { "min": 5, "max": 10 },
+      "room": "security_room",
+      "counts_toward_quota": true
+    },
+    {
+      "kind": "compare_crew_vitals",
+      "category": "regular",
+      "difficulty": 1,
+      "points": { "min": 5, "max": 10 },
+      "room": "security_room",
+      "counts_toward_quota": true
+    },
+    {
+      "kind": "sort_medicine_or_documents",
+      "category": "regular",
+      "difficulty": 2,
+      "points": { "min": 15, "max": 20 },
+      "room": "main_laboratory_storage",
+      "counts_toward_quota": true
+    },
+    {
+      "kind": "create_medicine_by_measurements",
+      "category": "regular",
+      "difficulty": 2,
+      "points": { "min": 15, "max": 20 },
+      "room": "main_laboratory_storage",
+      "counts_toward_quota": true
+    },
+    {
+      "kind": "sort_parts_keys_and_provisions",
+      "category": "regular",
+      "difficulty": 2,
+      "points": { "min": 15, "max": 20 },
+      "room": "warehouse",
+      "counts_toward_quota": true
+    },
+    {
+      "kind": "repair_equipment",
+      "category": "regular",
+      "difficulty": 2,
+      "points": { "min": 15, "max": 20 },
+      "room": "warehouse",
+      "counts_toward_quota": true
+    },
+    {
+      "kind": "check_sensors",
+      "category": "regular",
+      "difficulty": 2,
+      "points": { "min": 15, "max": 20 },
+      "room": "engineering",
+      "counts_toward_quota": true
+    },
+    {
+      "kind": "repair_and_refuel_generator",
+      "category": "regular",
+      "difficulty": 2,
+      "points": { "min": 15, "max": 20 },
+      "room": "generator_room",
+      "counts_toward_quota": true
+    },
+    {
+      "kind": "conduct_research",
+      "category": "regular",
+      "difficulty": 3,
+      "points": { "min": 25, "max": 40 },
+      "room": "main_laboratory",
+      "counts_toward_quota": true
+    },
+    {
+      "kind": "create_medicine_after_research",
+      "category": "regular",
+      "difficulty": 3,
+      "points": { "min": 25, "max": 40 },
+      "room": "main_laboratory",
+      "counts_toward_quota": true
+    },
+    {
+      "kind": "day_one_bunker_maintenance",
+      "category": "mandatory",
+      "difficulty": 1,
+      "points": null,
+      "room": null,
+      "counts_toward_quota": false
+    },
+    {
+      "kind": "emergency_generator_repair",
+      "category": "emergency",
+      "difficulty": 0,
+      "points": null,
+      "room": "generator_room",
+      "counts_toward_quota": false
+    }
+  ],
+  "rooms": [
+    { "id": 5, "room": "barracks", "dimensions": { "width": 15.0, "length": 10.0 } },
+    { "id": 3, "room": "main_laboratory", "dimensions": { "width": 15.0, "length": 15.0 } },
+    { "id": 6, "room": "medical_office", "dimensions": { "width": 8.0, "length": 6.0 } },
+    { "id": 7, "room": "containment", "dimensions": { "width": 7.0, "length": 5.0 } },
+    { "id": 4, "room": "main_laboratory_storage", "dimensions": { "width": 8.0, "length": 5.0 } },
+    { "id": 8, "room": "warehouse", "dimensions": { "width": 10.0, "length": 5.0 } },
+    { "id": 9, "room": "engineering", "dimensions": { "width": 6.0, "length": 6.0 } },
+    { "id": 10, "room": "generator_room", "dimensions": { "width": 7.0, "length": 7.0 } },
+    { "id": 11, "room": "communications_room", "dimensions": { "width": 5.0, "length": 5.0 } },
+    { "id": 12, "room": "security_room", "dimensions": { "width": 5.0, "length": 5.0 } },
+    { "id": 13, "room": "recreation_room", "dimensions": { "width": 5.0, "length": 6.0 } },
+    { "id": 2, "room": "main_exit", "dimensions": { "width": 6.0, "length": 5.0 } }
+  ]
+}

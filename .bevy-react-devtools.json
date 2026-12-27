@@ -1,0 +1,14 @@
+{
+  "open": false,
+  "tab": "nodes",
+  "mode": "right",
+  "width_frac": 0.3,
+  "float_x_frac": 0.08,
+  "float_y_frac": 0.1,
+  "float_w_frac": 0.33,
+  "float_h_frac": 0.7,
+  "reserve": false,
+  "overlay": true,
+  "paint_flash": false,
+  "split": 260.0
+}
