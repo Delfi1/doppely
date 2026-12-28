@@ -193,6 +193,36 @@ impl Plugin for ModelsPlugin {
     }
 }
 
+// Only replace the colour map. Unlisted groups keep the texture embedded in the GLB.
+macro_rules! selected_atlases {
+    ($($group:literal => $wear:literal),* $(,)?) => {
+        fn selected_atlas(group: &str) -> Option<&'static [u8]> {
+            match group {
+                $($group => Some(include_bytes!(concat!(
+                    "../../assets/models/variants/", $wear, "/", $group, ".png"
+                ))),)*
+                _ => None,
+            }
+        }
+    };
+}
+
+selected_atlases! {
+    "wall_pipes" => "moderate",
+    "room_details" => "moderate",
+    "doors" => "light",
+    "signs" => "light",
+    "furniture_b" => "clean",
+    "furniture_a" => "clean",
+    "generator_room" => "moderate",
+    "serum" => "clean",
+    "sorting" => "light",
+    "delivery" => "moderate",
+    "laboratory" => "clean",
+    "week" => "moderate",
+    "common" => "clean",
+}
+
 /// Waits for every file to be loaded or to fail, then keeps only meshes and materials.
 #[allow(clippy::too_many_arguments)]
 fn unpack(
@@ -203,6 +233,7 @@ fn unpack(
     paints: Res<Assets<GltfMaterial>>,
     mut models: ResMut<Models>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
 ) {
     let done = |file: &Handle<Gltf>| {
         server.is_loaded_with_dependencies(file)
@@ -214,6 +245,7 @@ fn unpack(
         return;
     }
     let mut shared = HashMap::new();
+    let mut atlases = HashMap::new();
     for (name, group, file) in std::mem::take(&mut models.waiting) {
         let pieces = (files.get(&file))
             .filter(|_| server.is_loaded_with_dependencies(&file))
@@ -223,8 +255,29 @@ fn unpack(
                     if let Some(known) = shared.get(&key) {
                         return Some(Handle::clone(known));
                     }
-                    let made =
-                        materials.add(standard_material_from_gltf_material(paints.get(handle)?));
+                    let mut material = standard_material_from_gltf_material(paints.get(handle)?);
+                    if let (Some(bytes), Some(original)) =
+                        (selected_atlas(group), material.base_color_texture.as_mut())
+                    {
+                        let replacement = atlases.entry(group).or_insert_with(|| {
+                            let sampler = images
+                                .get(&*original)
+                                .map(|image| image.sampler.clone())
+                                .unwrap_or_default();
+                            let image = Image::from_buffer(
+                                bytes,
+                                bevy::image::ImageType::Extension("png"),
+                                bevy::image::CompressedImageFormats::NONE,
+                                true,
+                                sampler,
+                                bevy::asset::RenderAssetUsages::RENDER_WORLD,
+                            )
+                            .expect("invalid selected model atlas");
+                            images.add(image)
+                        });
+                        *original = replacement.clone();
+                    }
+                    let made = materials.add(material);
                     shared.insert(key, made.clone());
                     Some(made)
                 })

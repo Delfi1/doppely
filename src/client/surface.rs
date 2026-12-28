@@ -45,18 +45,18 @@ macro_rules! coverings {
 }
 
 coverings! {
-    FloorCorridor "floor_corridor",
-    FloorMain "floor_main",
-    FloorClean "floor_clean",
-    FloorTechnical "floor_technical",
-    FloorLiving "floor_living",
-    FloorContainment "floor_containment",
-    WallCorridor "wall_corridor",
-    WallClean "wall_clean",
-    WallTechnical "wall_technical",
-    WallLiving "wall_living",
-    WallContainment "wall_containment",
-    Ceiling "ceiling",
+    FloorCorridor "variants/light/floor_corridor",
+    FloorMain "variants/clean/floor_main",
+    FloorClean "variants/light/floor_clean",
+    FloorTechnical "variants/moderate/floor_technical",
+    FloorLiving "variants/light/floor_living",
+    FloorContainment "variants/moderate/floor_containment",
+    WallCorridor "variants/moderate/wall_corridor",
+    WallClean "variants/moderate/wall_clean",
+    WallTechnical "variants/light/wall_technical",
+    WallLiving "variants/moderate/wall_living",
+    WallContainment "variants/light/wall_containment",
+    Ceiling "variants/moderate/ceiling",
 }
 
 /// What a face is drawn with: a texture, possibly dyed with the colour of the look, or that
