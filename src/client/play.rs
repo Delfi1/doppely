@@ -157,6 +157,7 @@ fn choose_view(
 }
 
 fn capture(
+    own: Query<&Stance, Own>,
     keys: Res<ButtonInput<KeyCode>>,
     buttons: Res<ButtonInput<MouseButton>>,
     ui: Query<&ReactInteraction>,
@@ -178,15 +179,16 @@ fn capture(
     let over = state.iter().any(|state| *state == ServerState::Ended);
     // The next day begins like the first one: control at once.
     let morning = std::mem::replace(&mut *paused, over) && !over;
+    let mid = play.view == View::Body && own.iter().any(|s| s.screen);
     let captured = playing
         && window.focused
-        && !keys.just_pressed(KeyCode::Escape)
+        && (mid || !keys.just_pressed(KeyCode::Escape))
         && (play.captured || morning || (buttons.just_pressed(MouseButton::Left) && !over_ui));
     let captured = captured && !played && !over;
     if play.captured != captured {
         play.captured = captured;
     }
-    let (grab, visible) = if captured {
+    let (grab, visible) = if captured && !mid {
         (CursorGrabMode::Locked, false)
     } else {
         (CursorGrabMode::None, true)
@@ -235,6 +237,9 @@ fn acts(keys: &ButtonInput<KeyCode>) -> Acts {
 }
 
 fn steer(
+    fixed: Res<Time<Fixed>>,
+    mut tab: Local<Option<std::time::Duration>>,
+    own: Query<&Stance, Own>,
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<AccumulatedMouseMotion>,
     time: Res<Time>,
@@ -243,6 +248,7 @@ fn steer(
     mut wish: ResMut<Wish>,
 ) {
     if !play.captured {
+        *tab = None;
         if play.view == View::Body {
             wish.0.walk = Vec2::ZERO;
             wish.0.acts = Acts::default();
@@ -259,9 +265,21 @@ fn steer(
         View::Scene => {}
         View::Body => {
             // The open menu of gestures takes the mouse.
-            let travel = if wheel.open { Vec2::ZERO } else { mouse.delta };
+            let travel = if wheel.open || own.iter().any(|s| s.screen) {
+                Vec2::ZERO
+            } else {
+                mouse.delta
+            };
             let (yaw, pitch) = turned(wish.0.yaw, wish.0.pitch, travel);
-            wish.0 = Intent::new(walk, yaw, pitch, run).with_acts(acts(&keys));
+            // Keep a tap until the next fixed input sample, even above 400 FPS.
+            if keys.just_pressed(KeyCode::Tab) {
+                *tab = Some(fixed.elapsed());
+            }
+            let mut action = acts(&keys);
+            if *tab == Some(fixed.elapsed()) {
+                action = action.with(Acts::SCREEN, true);
+            }
+            wish.0 = Intent::new(walk, yaw, pitch, run).with_acts(action);
         }
         View::Ghost => {
             let (yaw, pitch) = turned(play.yaw, play.pitch, mouse.delta);

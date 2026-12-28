@@ -18,6 +18,7 @@ mod film;
 mod headless;
 mod light;
 mod models;
+mod mid;
 mod play;
 #[cfg(feature = "render-probe")]
 mod render_probe;
@@ -645,6 +646,7 @@ fn main() -> std::io::Result<()> {
             )
         })?;
         let mut app = App::new();
+        ReactPlugins::register_bindings(&mut app);
         register_react_bindings(&mut app);
         return app.export_react_typescript(path);
     }
@@ -702,6 +704,7 @@ fn main() -> std::io::Result<()> {
         air::AirPlugin,
         contact::ContactPlugin,
         play::PlayPlugin,
+        mid::MidPlugin,
         exit::ExitPlugin,
         work::WorkViewPlugin,
         // Only here: the headless client is silent.

@@ -1,3 +1,4 @@
+import { Mid } from "./Mid";
 import { useEffect, useState } from "react";
 import { BevyStyle } from "bevy-react/jsx";
 import { emit, on, type DayState, type LobbyView, type WheelState, type WorkState } from "./bevy";
@@ -35,50 +36,6 @@ const powers: Record<number, string> = {
   6: "Today, once: hold E at a generator to cut the electricity.",
   7: "Today: strike with E. The first blow tears the suit, the second one takes them out.",
 };
-
-// Stage 6: the screen of the device on the arm (MID). Nobody else sees what it says.
-function Screen({ work, day, doppelganger }: { work: WorkState; day: DayState; doppelganger: boolean }) {
-  return (
-    <node style={screenStyle}>
-      <node style={rowStyle}>
-        <text style={clockStyle}>{`Day ${day.day}  /  ${day.time}`}</text>
-        <node style={pointsStyle}>
-          {!doppelganger && work.quota ? <text style={stepStyle}>{`You: ${work.points} / ${work.quota}`}</text> : null}
-          {day.quota ? <text style={stepStyle}>{`Team: ${day.points} / ${day.quota}`}</text> : null}
-          <text style={stepStyle}>{`Fine: ${day.fine} / 100`}</text>
-        </node>
-      </node>
-      {day.repair >= 0 ? <text style={badStyle}>{`NO ELECTRICITY: repair the generators (${day.repair}%)`}</text> : null}
-      {work.torn ? <text style={badStyle}>Your suit is torn: one more blow and you are out</text> : null}
-      {!doppelganger && day.day === 1 ? <text style={stepStyle}>First day: all three tasks are compulsory, 10 fine for each one missed</text> : null}
-      {!doppelganger && day.day === 7 ? <text style={badStyle}>No tasks today. It hunts you: run and do not stay alone.</text> : null}
-      {work.chain ? (
-        <node style={taskStyle}>
-          <text style={work.flasks >= 4 ? doneStyle : activeStyle}>{`THE SERUM, together: ${work.flasks} / 4`}</text>
-          <text style={stepStyle}>{work.chain}</text>
-        </node>
-      ) : null}
-      <node style={rowStyle}>
-        <text style={stepStyle}>{`Your number: ${work.number}`}</text>
-        <text style={stepStyle}>{`Noted number: ${work.noted || "none"}`}</text>
-      </node>
-      {doppelganger ? <node style={taskStyle}><text>{day.day === 7 ? "The last day. Leave nobody." : "No tasks. Blend in and get in the way."}</text><text style={stepStyle}>{powers[day.day] ?? ""}</text><text style={stepStyle}>One thing at a time, 45 s at most, then a 20 s pause.</text></node> : null}
-      {work.tasks.map((task) => (
-        <node key={task.title} style={taskStyle}>
-          <text style={task.state === "confirmed" ? doneStyle : task.state === "assigned" ? plainStyle : activeStyle}>
-            {`${marks[task.state] ?? ""} ${task.title} (+${task.points})`}
-          </text>
-          {task.state === "confirmed" ? null : (
-            <text style={stepStyle}>{task.state === "done" ? "Finished, not confirmed yet" : task.step}</text>
-          )}
-        </node>
-      ))}
-      {work.hint ? <node style={confirmStyle}><text>{work.hint}</text></node> : null}
-      {!doppelganger ? <text style={smallStyle}>Only confirmed tasks count. Be in the BARRACKS at 21:00.</text> : null}
-      <text style={smallStyle}>{!doppelganger ? "E: confirm / Tab: lower the arm" : "Tab: lower the arm"}</text>
-    </node>
-  );
-}
 
 // The last half minute, for everybody.
 function Countdown({ day, observer }: { day: DayState; observer: boolean }) {
@@ -204,7 +161,7 @@ function Work({ work, day, doppelganger }: { work: WorkState; day: DayState; dop
         ) : null}
         {work.notice ? <node style={hintStyle}><text style={noticeStyle}>{work.notice}</text></node> : null}
       </node>
-      {work.screen ? <Screen work={work} day={day} doppelganger={doppelganger} /> : null}
+
       <node style={slotsStyle}>
         {work.crate_step ? (
           <node style={hintStyle}><text>{`${work.crate_step} / G: put down`}</text></node>
@@ -268,6 +225,12 @@ type LobbyProps = { state: LobbyView; view: string; mouse: string; work: WorkSta
 
 function Lobby({ state, view, mouse, work, day, wheel }: LobbyProps) {
   const host = state.me === state.host;
+  const [balance, setBalance] = useState<number|null>(null);
+  useEffect(()=>{
+    if(!state.day&&!state.week || day?.ending) setBalance(null);
+    else if(work?.result && day?.result) setBalance(work.result.total);
+    else if(day?.day===1) setBalance(0);
+  },[state.day,state.week,day?.day,day?.ending,work?.result,day?.result]);
   const count = state.players.length;
   const canStart = state.ready && count >= state.min && count <= state.max;
   // Stage 3.7: in inspection mode (F3) the lobby steps aside so the viewpoint is visible.
@@ -284,7 +247,9 @@ function Lobby({ state, view, mouse, work, day, wheel }: LobbyProps) {
   if (mouse === "captured") {
     return (
       <node style={coverStyle}>
-        {work && day && state.role !== "Observer" ? <Work work={work} day={day} doppelganger={state.role === "Doppelganger"} /> : null}
+        {work?.screen && day && !wheel?.open && (state.role==="Employee" || state.role==="Doppelganger") ?
+          <Mid work={work} day={day} balance={balance} power={powers[day.day]??""} doppelganger={state.role==="Doppelganger"}/> : null}
+        {work && !work.screen && day && state.role !== "Observer" ? <Work work={work} day={day} doppelganger={state.role === "Doppelganger"} /> : null}
         {day ? <Countdown day={day} observer={state.role !== "Employee"} /> : null}
         {day ? <Alarm day={day} work={state.role === "Employee" ? work : null} /> : null}
         {day && state.role === "Observer" && day.left < 0 ? (

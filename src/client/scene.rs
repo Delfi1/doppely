@@ -267,7 +267,7 @@ pub fn sync_scene(
         tag,
     ));
     for mut camera in &mut ui {
-        camera.order = 1;
+        camera.order = 2;
         camera.clear_color = ClearColorConfig::None;
     }
     *shown = ShownScene {
@@ -470,7 +470,7 @@ mod tests {
             let shown = app.world().resource::<ShownScene>();
             assert_eq!((shown.items, shown.drawn), (3, blocks));
             assert_eq!(count::<With<WorldCamera>>(&mut app), 1);
-            assert_eq!(ui_camera(&mut app), (1, true));
+            assert_eq!(ui_camera(&mut app), (2, true));
 
             // The same map again (a repeated change, e.g. lobby updates or the match start
             // touching the assembler) keeps the very same entities.

@@ -1297,7 +1297,7 @@ pub enum What {
 }
 
 fn screen_parts(arm: bool) -> Vec<Part> {
-    let glass = Srgba::new(0.3, 0.85, 1.0, 0.35);
+    let glass = Srgba::new(0.02, 0.65, 0.21, 0.32);
     let mut parts = vec![glowing(Form::Cube, glass, [0.0; 3], [0.4, 0.26, 0.004])];
     if arm {
         // The one it belongs to; the model has its own.
@@ -1308,7 +1308,9 @@ fn screen_parts(arm: bool) -> Vec<Part> {
             [0.08, 0.08, 0.34],
         ));
     }
-    let edge = rgb(0.45, 0.9, 1.0);
+    let edge = rgb(0.28, 1.0, 0.5);
+    parts.push(part(Form::Cube, DARK, [0.0, -0.19, 0.005], [0.106, 0.043, 0.065]));
+    parts.push(glowing(Form::Cube, edge, [0., -0.165, 0.005], [0.076, 0.006, 0.028]));
     for side in [-1.0, 1.0] {
         parts.push(glowing(
             Form::Cube,
