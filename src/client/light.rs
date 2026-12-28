@@ -98,11 +98,19 @@ pub fn lamps(world: &WorldDescription) -> Vec<Lamp> {
 
 /// What is left where no lamp reaches.
 const DUSK: Vec3 = Vec3::new(0.12, 0.135, 0.15);
+const DARK_DUSK: Vec3 = Vec3::new(0.075, 0.085, 0.095);
+
+pub(super) fn dark_requested() -> bool {
+    !(doppely::perf::enabled() && std::env::args_os().any(|a| a == "--perf-light-reference"))
+}
 
 /// The light of all lamps on what stands still.
 pub struct Glow {
     /// With the boxes that can stand between it and something it reaches.
     lamps: Vec<(Lamp, Vec<(Vec3, Vec3)>)>,
+    dusk: Vec3,
+    bounce: f32,
+    blocked_bounce: f32,
 }
 
 impl Glow {
@@ -125,7 +133,11 @@ impl Glow {
                 .filter(|&(min, max)| lamp.at.distance(lamp.at.clamp(min, max)) < REACH)
                 .collect()
         };
+        let dark = dark_requested();
         Self {
+            dusk: if dark { DARK_DUSK } else { DUSK },
+            bounce: if dark { 0.065 } else { 0.10 },
+            blocked_bounce: if dark { 0.022 } else { 0.035 },
             lamps: (lamps(world).into_iter())
                 .filter(|lamp| !lamp.dead)
                 .map(|lamp| {
@@ -139,7 +151,7 @@ impl Glow {
     /// Linear colour of the light on a face.
     pub fn at(&self, p: Vec3, normal: Vec3) -> [f32; 4] {
         // Never quite black.
-        let mut light = DUSK;
+        let mut light = self.dusk;
         let from = p + normal * 0.06;
         for (lamp, boxes) in &self.lamps {
             let way = lamp.at - from;
@@ -153,7 +165,7 @@ impl Glow {
             let strength = edge * edge * 7.2 / (1.0 + far * far * 0.42);
             // Straight on it, and what the room throws back.
             let straight = way.dot(normal).max(0.0) / far.max(0.01);
-            let gained = strength * (0.95 * straight * down * down * down + 0.10);
+            let gained = strength * (0.95 * straight * down * down * down + self.bounce);
             if gained < 0.01 {
                 continue;
             }
@@ -162,7 +174,11 @@ impl Glow {
             let mut part = gained;
             for &(min, max) in boxes {
                 if ray_box(from, way, min, max).is_some_and(|t| t < 1.0) {
-                    part = if max.y > 2.9 { 0.0 } else { strength * 0.035 };
+                    part = if max.y > 2.9 {
+                        0.0
+                    } else {
+                        strength * self.blocked_bounce
+                    };
                     if part == 0.0 {
                         break;
                     }
@@ -206,6 +222,87 @@ struct Bulb {
 struct Tube;
 
 const BULB: f32 = 150_000.0;
+/// Spatial index of only the lights whose visible shafts can reach a particle.
+/// The grid is built once per map. A particle checks a local list of lamps,
+// not every lamp or box in the base.
+pub struct DustLights {
+    glow: Glow,
+    cells: std::collections::HashMap<IVec2, Vec<usize>>,
+}
+fn dust_cell(p: Vec3) -> IVec2 {
+    (p.xz() / 2.0).floor().as_ivec2()
+}
+
+// Match the outermost shell in air::rays: rectangular tube widening down to
+// 2.5 m below the fixture, fading at its edges and along its length.
+fn shaft_light(lamp: &Lamp, at: Vec3) -> f32 {
+    let down = (2.88 - at.y) / 2.5;
+    if !(0.0..1.0).contains(&down) {
+        return 0.0;
+    }
+    let long = 0.58 + 0.62 * down;
+    let wide = 0.13 + 0.75 * down;
+    let local = (at - lamp.at).abs();
+    let (a, b) = if lamp.along_x {
+        (local.x, local.z)
+    } else {
+        (local.z, local.x)
+    };
+    let side = (1.0 - (a / long).max(b / wide)).clamp(0.0, 1.0);
+    if side == 0.0 {
+        return 0.0;
+    }
+    let edge = side * side * (3.0 - 2.0 * side);
+    let axial = if down < 0.35 {
+        1.0 - 0.5 * down / 0.35
+    } else if down < 0.7 {
+        0.5 - 0.34 * (down - 0.35) / 0.35
+    } else {
+        0.16 * (1.0 - down) / 0.3
+    };
+    edge * axial
+}
+impl DustLights {
+    pub fn new(world: &WorldDescription) -> Self {
+        Self::from_glow(Glow::new(world))
+    }
+    fn from_glow(glow: Glow) -> Self {
+        let mut cells = std::collections::HashMap::<IVec2, Vec<usize>>::new();
+        for (i, (lamp, _)) in glow.lamps.iter().enumerate() {
+            let min = dust_cell(lamp.at - Vec3::splat(1.25));
+            let max = dust_cell(lamp.at + Vec3::splat(1.25));
+            for x in min.x..=max.x {
+                for y in min.y..=max.y {
+                    cells.entry(IVec2::new(x, y)).or_default().push(i);
+                }
+            }
+        }
+        Self { glow, cells }
+    }
+    pub fn at(&self, p: Vec3) -> f32 {
+        let Some(indices) = self.cells.get(&dust_cell(p)) else {
+            return 0.0;
+        };
+        let mut light = 0.0f32;
+        for &i in indices {
+            let (lamp, boxes) = &self.glow.lamps[i];
+            let brightness = shaft_light(lamp, p);
+            if brightness <= light {
+                continue;
+            }
+            let way = lamp.at - p;
+            if boxes
+                .iter()
+                .any(|&(min, max)| ray_box(p, way, min, max).is_some_and(|t| t < 0.98))
+            {
+                continue;
+            }
+            light = brightness;
+        }
+        light
+    }
+}
+
 /// Of the emergency light.
 const RED: Color = Color::linear_rgb(1.0, 0.12, 0.08);
 
@@ -839,6 +936,35 @@ mod tests {
     }
 
     #[test]
+    fn dust_is_illuminated_only_inside_an_unblocked_shaft() {
+        let lamp = Lamp {
+            at: Vec3::new(0.0, HANG, 0.0),
+            color: Vec3::ONE,
+            along_x: true,
+            dead: false,
+        };
+        let at = Vec3::new(0.0, 2.0, 0.0);
+        let edge = Vec3::new(0.6, 2.0, 0.0);
+        assert!(shaft_light(&lamp, at) > shaft_light(&lamp, edge));
+        assert_eq!(shaft_light(&lamp, Vec3::new(0.0, 2.0, 2.0)), 0.0);
+        assert_eq!(shaft_light(&lamp, Vec3::new(0.0, 0.1, 0.0)), 0.0);
+        let glow = |boxes| Glow {
+            lamps: vec![(lamp, boxes)],
+            dusk: DARK_DUSK,
+            bounce: 0.065,
+            blocked_bounce: 0.022,
+        };
+        let clear = DustLights::from_glow(glow(vec![]));
+        assert!(clear.at(at) > 0.0);
+        assert_eq!(clear.at(Vec3::new(20.0, 2.0, 0.0)), 0.0);
+        let blocked = DustLights::from_glow(glow(vec![(
+            Vec3::new(-1.0, 2.2, -1.0),
+            Vec3::new(1.0, 2.4, 1.0),
+        )]));
+        assert_eq!(blocked.at(at), 0.0);
+    }
+
+    #[test]
     fn lamps_light_their_own_room() {
         let slab = |owner, x0, x1| Slab {
             level: Level::Floor,
@@ -860,6 +986,6 @@ mod tests {
         let under = lamps[0].at.with_y(0.0);
         assert!(sum(under) > 1.5 * sum(under + Vec3::Z * 3.0));
         // Nothing of them arrives far away.
-        assert_eq!(sum(Vec3::splat(40.0).with_y(0.0)), DUSK.element_sum());
+        assert_eq!(sum(Vec3::splat(40.0).with_y(0.0)), glow.dusk.element_sum());
     }
 }

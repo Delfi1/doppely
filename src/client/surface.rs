@@ -137,34 +137,42 @@ impl Skin {
         }
         let at =
             |x: u32, y: u32| a + (b - a) * (x as f32 / n as f32) + (d - a) * (y as f32 / m as f32);
-        // Neighbouring tiles share their corners.
-        let light: Vec<[f32; 4]> = (0..(n + 1) * (m + 1))
-            .map(|i| glow.at(at(i % (n + 1), i / (n + 1)), normal))
-            .collect();
+        // One indexed vertex per grid corner: the old four vertices of every
+        // tile had identical position, normal, UV and baked light at shared corners.
+        let base = self.positions.len() as u32;
+        let stride = n + 1;
+        for i in 0..stride * (m + 1) {
+            let p = at(i % stride, i / stride);
+            self.vertex(p, glow.at(p, normal), normal);
+        }
         for i in 0..n * m {
             let (x, y) = (i % n, i / n);
-            let ring = [(x, y), (x + 1, y), (x + 1, y + 1), (x, y + 1)];
-            let lit = ring.map(|(x, y)| light[(y * (n + 1) + x) as usize]);
-            self.tile(ring.map(|(x, y)| at(x, y)), lit, normal, way);
+            let start = base + y * stride + x;
+            let ring = [start, start + 1, start + stride + 1, start + stride];
+            self.indices.extend(way.map(|j| ring[j as usize]));
         }
     }
 
     fn tile(&mut self, corners: [Vec3; 4], light: [[f32; 4]; 4], normal: Vec3, way: [u32; 6]) {
         let base = self.positions.len() as u32;
         for (p, light) in corners.into_iter().zip(light) {
-            self.positions.push(p.to_array());
-            self.normals.push(normal.to_array());
-            self.colors.push(light);
-            let uv = if normal.y.abs() > 0.5 {
-                Vec2::new(p.x, p.z) / REPEAT
-            } else {
-                // To the right of whoever looks at it.
-                let along = Vec3::Y.cross(normal);
-                Vec2::new(p.dot(along) / REPEAT, 1.0 - p.y / WALL)
-            };
-            self.uvs.push(uv.to_array());
+            self.vertex(p, light, normal);
         }
         self.indices.extend(way.map(|i| base + i));
+    }
+
+    fn vertex(&mut self, p: Vec3, light: [f32; 4], normal: Vec3) {
+        self.positions.push(p.to_array());
+        self.normals.push(normal.to_array());
+        self.colors.push(light);
+        let uv = if normal.y.abs() > 0.5 {
+            Vec2::new(p.x, p.z) / REPEAT
+        } else {
+            // To the right of whoever looks at it.
+            let along = Vec3::Y.cross(normal);
+            Vec2::new(p.dot(along) / REPEAT, 1.0 - p.y / WALL)
+        };
+        self.uvs.push(uv.to_array());
     }
 
     pub fn mesh(self) -> Mesh {
@@ -398,14 +406,23 @@ pub fn color(finish: Finish) -> Color {
     }
 }
 
-pub fn material(finish: Finish, images: &mut Assets<Image>) -> StandardMaterial {
+pub fn material(
+    finish: Finish,
+    images: &mut Assets<Image>,
+    cache: &mut std::collections::HashMap<Covering, Handle<Image>>,
+) -> StandardMaterial {
     let covering = match finish {
         Finish::Covered(covering) | Finish::Dyed(covering, _) => Some(covering),
         _ => None,
     };
     StandardMaterial {
         base_color: color(finish),
-        base_color_texture: covering.map(|covering| images.add(picture(covering))),
+        base_color_texture: covering.map(|covering| {
+            cache
+                .entry(covering)
+                .or_insert_with(|| images.add(picture(covering)))
+                .clone()
+        }),
         alpha_mode: match finish {
             Finish::Plain(look) if look.transparent() => AlphaMode::Blend,
             _ => AlphaMode::Opaque,
@@ -433,6 +450,43 @@ mod tests {
             );
             let whole: u32 = (0..MIPS).map(|i| (size.x >> i) * (size.y >> i) * 4).sum();
             assert_eq!(image.data.unwrap().len(), whole as usize);
+        }
+    }
+
+    #[test]
+    fn indexed_face_preserves_every_triangle_attribute() {
+        let world = WorldDescription::default();
+        let glow = Glow::new(&world);
+        let corners = [
+            Vec3::ZERO,
+            Vec3::X * 4.0,
+            Vec3::X * 4.0 + Vec3::Y * 3.0,
+            Vec3::Y * 3.0,
+        ];
+        let normal = Vec3::Z;
+        let way = [0, 1, 2, 0, 2, 3];
+        let mut indexed = Skin::default();
+        indexed.push(&glow, corners, normal, way);
+        let mut original = Skin::default();
+        let [a, b, _, d] = corners;
+        let (n, m) = (8u32, 6u32);
+        let at =
+            |x: u32, y: u32| a + (b - a) * (x as f32 / n as f32) + (d - a) * (y as f32 / m as f32);
+        for i in 0..n * m {
+            let (x, y) = (i % n, i / n);
+            let ring = [(x, y), (x + 1, y), (x + 1, y + 1), (x, y + 1)];
+            let corners = ring.map(|(x, y)| at(x, y));
+            original.tile(corners, corners.map(|p| glow.at(p, normal)), normal, way);
+        }
+        assert_eq!(indexed.indices.len(), original.indices.len());
+        assert_eq!(indexed.positions.len(), 63);
+        assert_eq!(original.positions.len(), 192);
+        for (&a, &b) in indexed.indices.iter().zip(&original.indices) {
+            let (a, b) = (a as usize, b as usize);
+            assert_eq!(indexed.positions[a], original.positions[b]);
+            assert_eq!(indexed.normals[a], original.normals[b]);
+            assert_eq!(indexed.uvs[a], original.uvs[b]);
+            assert_eq!(indexed.colors[a], original.colors[b]);
         }
     }
 
@@ -483,7 +537,20 @@ mod tests {
                 .sum()
         };
         let skins = cover(&world, &merged);
-        let drawn: f32 = skins.iter().map(|(_, s)| area(&s.positions)).sum();
+        let drawn: f32 = skins
+            .iter()
+            .map(|(_, s)| {
+                s.indices
+                    .chunks_exact(3)
+                    .map(|indices| {
+                        let [a, b, c] = std::array::from_fn(|i| {
+                            Vec3::from_array(s.positions[indices[i] as usize])
+                        });
+                        (b - a).cross(c - a).length() / 2.0
+                    })
+                    .sum::<f32>()
+            })
+            .sum();
         let planned: f32 = merged.iter().map(|b| area(&b.positions)).sum();
         assert!(
             (drawn - planned).abs() < 0.01 * planned,

@@ -7,7 +7,7 @@ struct Eye {
 }
 
 // `contact.rs` makes a second shader of this one for a depth with several samples.
-@group(0) @binding(0) var depth: texture_depth_2d;
+@group(0) @binding(0) var depth: texture_2d<f32>;
 @group(0) @binding(1) var<uniform> eye: Eye;
 @group(0) @binding(2) var shade: texture_2d<f32>;
 
@@ -15,7 +15,7 @@ const COUNT: i32 = 18;
 
 // Metres ahead of the eye. The far end of the depth is nought.
 fn ahead(at: vec2<i32>) -> f32 {
-    return eye.near / max(textureLoad(depth, at, 0), 0.00001);
+    return textureLoad(depth, at, 0).r;
 }
 
 fn place(at: vec2<i32>, size: vec2<f32>) -> vec3<f32> {

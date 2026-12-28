@@ -25,7 +25,7 @@ use doppely::map::world::WorldDescription;
 use doppely::*;
 
 use super::Membership;
-use super::surface::{self, Finish};
+use super::surface::{self, Covering, Finish};
 
 /// The world the scene should show: generation, digest and description of the assembled map.
 #[derive(Resource, Default)]
@@ -91,6 +91,7 @@ pub struct SceneAssets {
     meshes: HashMap<Shape, Handle<Mesh>>,
     materials: HashMap<Look, Handle<StandardMaterial>>,
     finishes: HashMap<Finish, Handle<StandardMaterial>>,
+    coverings: HashMap<Covering, Handle<Image>>,
 }
 
 impl SceneAssets {
@@ -148,6 +149,7 @@ impl Plugin for ScenePlugin {
                 meshes: HashMap::new(),
                 materials: HashMap::new(),
                 finishes: HashMap::new(),
+                coverings: HashMap::new(),
             })
             .add_systems(Update, (sync_scene, inspect, place_camera).chain());
     }
@@ -184,6 +186,7 @@ pub fn sync_scene(
         for mut camera in &mut ui {
             camera.order = 0;
             camera.clear_color = ClearColorConfig::Default;
+            camera.output_mode = default();
         }
         return;
     };
@@ -219,8 +222,17 @@ pub fn sync_scene(
         }
         SceneMode::Merged => {
             for (finish, skin) in surface::cover(world, &batches(&plan)) {
-                let material = (assets.finishes.entry(finish))
-                    .or_insert_with(|| materials.add(surface::material(finish, &mut images)));
+                let material = if let Some(material) = assets.finishes.get(&finish) {
+                    material.clone()
+                } else {
+                    let material = materials.add(surface::material(
+                        finish,
+                        &mut images,
+                        &mut assets.coverings,
+                    ));
+                    assets.finishes.insert(finish, material.clone());
+                    material
+                };
                 commands.spawn((
                     Mesh3d(meshes.add(skin.mesh())),
                     MeshMaterial3d(material.clone()),
@@ -244,11 +256,21 @@ pub fn sync_scene(
     }
     let views = viewpoints(world);
     let first = views[0];
+    // Both cameras use the same intermediate target and MSAA. The later HUD can
+    // write the complete composited image, eliminating the world's redundant blit.
+    let fuse = doppely::perf::enabled()
+        && std::env::args_os().any(|a| a == "--perf-fuse-output")
+        && ui.iter().any(|camera| camera.is_active);
     commands.spawn((
         Camera3d::default(),
         Camera {
             order: 0,
             clear_color: ClearColorConfig::Custom(BACKGROUND),
+            output_mode: if fuse {
+                bevy::camera::CameraOutputMode::Skip
+            } else {
+                default()
+            },
             ..default()
         },
         Tonemapping::Reinhard,
@@ -259,7 +281,11 @@ pub fn sync_scene(
     ));
     commands.spawn((
         DirectionalLight {
-            illuminance: 900.0,
+            illuminance: if super::light::dark_requested() {
+                500.0
+            } else {
+                900.0
+            },
             shadow_maps_enabled: false,
             ..default()
         },
@@ -269,6 +295,14 @@ pub fn sync_scene(
     for mut camera in &mut ui {
         camera.order = 2;
         camera.clear_color = ClearColorConfig::None;
+        camera.output_mode = if fuse {
+            bevy::camera::CameraOutputMode::Write {
+                blend_state: Some(bevy::render::render_resource::BlendState::REPLACE),
+                clear_color: ClearColorConfig::Default,
+            }
+        } else {
+            default()
+        };
     }
     *shown = ShownScene {
         key: Some(key),

@@ -17,9 +17,10 @@ mod exit;
 mod film;
 mod headless;
 mod light;
-mod models;
 mod mid;
+mod models;
 mod play;
+mod portal;
 #[cfg(feature = "render-probe")]
 mod render_probe;
 mod scene;
@@ -447,6 +448,8 @@ fn assemble_map(
     mut started: Local<Option<std::time::Instant>>,
 ) {
     let now = time.elapsed();
+    // The received map is immutable. No copying or comparing its whole geometry
+    // on every rendered frame (or every tick of a headless client).
     let before = assembly.state().clone();
     let assembler = &mut assembly.bypass_change_detection().0;
     let withdrawn = (assembler.ready())
@@ -537,8 +540,51 @@ fn network(app: &mut App) {
     );
 }
 
+#[derive(Component)]
+struct FpsCounter;
+
 fn setup_ui_camera(mut commands: Commands) {
-    commands.spawn((Camera2d, IsDefaultUiCamera));
+    let mut camera = commands.spawn((Camera2d, IsDefaultUiCamera));
+    if !(doppely::perf::enabled() && std::env::args_os().any(|a| a == "--perf-ui-reference")) {
+        // HUD does not render world meshes. Keep the same MSAA as the world camera:
+        // mixed sample counts on the shared target leave a stale composited frame.
+        camera.insert(bevy::camera::visibility::RenderLayers::none());
+    }
+    commands.spawn((
+        FpsCounter,
+        Text::new("FPS: —"),
+        TextFont::from_font_size(20.0),
+        TextColor(Color::WHITE),
+        BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.65)),
+        Node {
+            position_type: PositionType::Absolute,
+            top: Val::Px(10.0),
+            right: Val::Px(10.0),
+            padding: UiRect::axes(Val::Px(8.0), Val::Px(4.0)),
+            ..default()
+        },
+        GlobalZIndex(i32::MAX),
+        bevy::ui::FocusPolicy::Pass,
+    ));
+}
+
+fn update_fps(
+    time: Res<Time<Real>>,
+    mut sample: Local<(f64, u32)>,
+    mut label: Query<&mut Text, With<FpsCounter>>,
+) {
+    sample.0 += time.delta_secs_f64();
+    sample.1 += 1;
+    if sample.0 < 0.5 {
+        return;
+    }
+    let text = format!("FPS: {:.0}", f64::from(sample.1) / sample.0);
+    for mut label in &mut label {
+        if label.0 != text {
+            label.0.clone_from(&text);
+        }
+    }
+    *sample = (0.0, 0);
 }
 
 fn register_react_bindings(app: &mut App) {
@@ -559,7 +605,15 @@ fn register_react_bindings(app: &mut App) {
 fn window_plugin() -> WindowPlugin {
     let mut window = Window::default();
     if doppely::perf::enabled() {
-        window.present_mode = bevy::window::PresentMode::AutoNoVsync;
+        if !std::env::args_os().any(|arg| arg == "--perf-vsync") {
+            window.present_mode = bevy::window::PresentMode::AutoNoVsync;
+        }
+        if std::env::args_os().any(|arg| arg == "--perf-mailbox") {
+            window.present_mode = bevy::window::PresentMode::Mailbox;
+        }
+        if std::env::args_os().any(|arg| arg == "--perf-latency-one") {
+            window.desired_maximum_frame_latency = std::num::NonZeroU32::new(1);
+        }
         if let Some((w, h, pos)) = doppely::perf::window_geometry() {
             window.resolution =
                 bevy::window::WindowResolution::new(w, h).with_scale_factor_override(1.0);
@@ -588,6 +642,7 @@ fn report_perf(
     meshes: Res<Assets<Mesh>>,
     materials: Res<Assets<StandardMaterial>>,
     mut scene_since: Local<Option<(Option<u32>, std::time::Instant)>>,
+    diagnostics: Option<Res<bevy::diagnostic::DiagnosticsStore>>,
 ) {
     let key = shown.key.map(|k| k.0);
     if scene_since.is_none_or(|(k, _)| k != key) {
@@ -633,6 +688,40 @@ fn report_perf(
         meshes.len(),
         materials.len(),
     );
+    if std::env::args_os().any(|arg| arg == "--perf-render")
+        && let Some(diagnostics) = diagnostics
+    {
+        for d in diagnostics.iter() {
+            if let Some(avg) = d.average() {
+                println!("RENDER_DIAG {} average={:.3}{}", d.path(), avg, d.suffix);
+            }
+        }
+    }
+}
+
+fn perf_shot(
+    member: Res<Membership>,
+    mut timer: Local<Option<std::time::Instant>>,
+    mut done: Local<bool>,
+    mut commands: Commands,
+) {
+    if *done || member.role.is_none() {
+        return;
+    }
+    let since = timer.get_or_insert_with(std::time::Instant::now);
+    if since.elapsed().as_secs() < 15 {
+        return;
+    }
+    *done = true;
+    if let Some(path) = std::env::args_os()
+        .skip_while(|a| a != "--perf-shot")
+        .nth(1)
+    {
+        use bevy::render::view::screenshot::{Screenshot, save_to_disk};
+        commands
+            .spawn(Screenshot::primary_window())
+            .observe(save_to_disk(std::path::PathBuf::from(path)));
+    }
 }
 
 fn main() -> std::io::Result<()> {
@@ -694,12 +783,14 @@ fn main() -> std::io::Result<()> {
     app.add_plugins(DefaultPlugins.set(window_plugin()));
     network(&mut app);
     app.add_plugins(ReactPlugins);
-    app.add_systems(Startup, setup_ui_camera);
+    app.add_systems(Startup, setup_ui_camera)
+        .add_systems(Update, update_fps);
     // Stage 3.7: the map scene under the UI, window client only.
     app.add_plugins((
         models::ModelsPlugin,
         employee::EmployeePlugin,
         scene::ScenePlugin,
+        portal::PortalPlugin,
         light::LightPlugin,
         air::AirPlugin,
         contact::ContactPlugin,
@@ -712,7 +803,11 @@ fn main() -> std::io::Result<()> {
     ))
     .insert_resource(GlobalAmbientLight {
         color: Color::WHITE,
-        brightness: 260.0,
+        brightness: if light::dark_requested() {
+            170.0
+        } else {
+            260.0
+        },
         affects_lightmapped_meshes: true,
     })
     .add_systems(
@@ -732,10 +827,17 @@ fn main() -> std::io::Result<()> {
     if std::env::args_os().any(|arg| arg == "--report") {
         app.add_systems(PostUpdate, headless::report);
     }
+    // GPU/CPU render-pass timestamps, only for explicitly requested diagnostics.
+    if doppely::perf::enabled() && std::env::args_os().any(|arg| arg == "--perf-render") {
+        app.add_plugins(bevy::render::diagnostic::RenderDiagnosticsPlugin);
+    }
     // Stage 3.8: frame timing, only for measurement runs.
     if doppely::perf::enabled() {
         app.add_plugins(doppely::perf::PerfPlugin)
             .add_systems(Last, report_perf);
+        if std::env::args_os().any(|a| a == "--perf-shot") {
+            app.add_systems(Last, perf_shot);
+        }
     }
     if let Some(folder) = film::folder() {
         film::add(&mut app, folder);

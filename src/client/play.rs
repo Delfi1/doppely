@@ -299,7 +299,28 @@ pub fn look_through(
     time: Res<Time>,
     body: Query<&Position, Own>,
     mut camera: Query<&mut Transform, With<WorldCamera>>,
+    shown: Res<ShownScene>,
+    mut fixed: Local<Option<Option<usize>>>,
 ) {
+    // Diagnostic only: a common static room/corridor camera across independent A/B matches.
+    let index = *fixed.get_or_insert_with(|| {
+        if !doppely::perf::enabled() {
+            return None;
+        }
+        std::env::args()
+            .skip_while(|a| a != "--perf-fixed-view")
+            .nth(1)?
+            .parse()
+            .ok()
+    });
+    if play.view == View::Body
+        && let Some(v) = index.and_then(|i| shown.views.get(i))
+    {
+        for mut camera in &mut camera {
+            *camera = Transform::from_translation(v.eye).looking_at(v.target, Vec3::Y);
+        }
+        return;
+    }
     let (eye, yaw, pitch) = match play.view {
         View::Scene => return,
         View::Ghost => (play.eye, play.yaw, play.pitch),

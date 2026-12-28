@@ -7,7 +7,7 @@
 //! builds from it (stage 3.5). Pure logic: time is
 //! passed in, so tests drive every ordering without a network.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use super::wire::{self, MapDigest, WireError};
 use super::world::{WorldDescription, WorldError};
@@ -80,7 +80,7 @@ pub enum AssemblyState {
     #[default]
     Idle,
     Collecting,
-    Ready(Box<AssembledMap>),
+    Ready(Arc<AssembledMap>),
     Failed(AssemblyError),
 }
 
@@ -259,7 +259,7 @@ impl MapAssembler {
                 return;
             }
         };
-        self.state = AssemblyState::Ready(Box::new(AssembledMap {
+        self.state = AssemblyState::Ready(Arc::new(AssembledMap {
             generation: header.generation,
             digest: header.digest,
             description,
