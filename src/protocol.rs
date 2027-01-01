@@ -47,6 +47,8 @@ pub enum MapStatus {
 
 #[derive(Component, Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Reflect, Default)]
 pub struct LobbyInfo {
+    /// A development server allows its host to use the diagnostic camera.
+    pub dev_spectator: bool,
     pub players: Vec<u32>,
     pub host: Option<u32>,
     pub mode: Mode,
@@ -56,6 +58,28 @@ pub struct LobbyInfo {
 }
 
 pub struct LobbyChannel;
+
+/// Diagnostic-only query. No entity IDs or task lists are broadcast.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug)]
+pub struct SpectatorRequest {
+    pub sequence: u32,
+    pub eye: [f32; 3],
+    /// After selecting the nearest character, refresh the same target until Tab closes.
+    pub target: Option<u32>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct SpectatorTarget {
+    pub id: u32,
+    pub suit: String,
+    pub tasks: Vec<crate::work::TaskLine>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct SpectatorReply {
+    pub sequence: u32,
+    pub target: Option<SpectatorTarget>,
+}
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LobbyCommand {
@@ -155,6 +179,10 @@ impl Plugin for ProtocolPlugin {
         app.register_message::<LobbyReply>()
             .add_direction(NetworkDirection::ServerToClient);
         app.register_message::<Worklist>()
+            .add_direction(NetworkDirection::ServerToClient);
+        app.register_message::<SpectatorRequest>()
+            .add_direction(NetworkDirection::ClientToServer);
+        app.register_message::<SpectatorReply>()
             .add_direction(NetworkDirection::ServerToClient);
         app.register_message::<GestureRequest>()
             .add_direction(NetworkDirection::ClientToServer);

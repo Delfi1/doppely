@@ -11,7 +11,7 @@ use bevy::post_process::effect_stack::{ChromaticAberration, Vignette};
 use bevy::render::view::{ColorGrading, ColorGradingGlobal, ColorGradingSection};
 
 use super::light::Lamp;
-use super::scene::{SceneSource, WorldCamera};
+use super::scene::WorldCamera;
 use super::*;
 
 /// The dust is a box of this size around the camera: what leaves it comes in opposite.
@@ -25,14 +25,21 @@ pub struct AirPlugin;
 
 impl Plugin for AirPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<DustField>()
-            .add_systems(Startup, spawn_dust)
-            .add_systems(Update, (refresh_dust_lights, float_dust).chain());
+        app.add_systems(Startup, spawn_dust)
+            .add_systems(Update, float_dust);
     }
 }
 
 /// Of the camera of the world; the interface has its own and stays sharp.
 pub fn lens() -> impl Bundle {
+    (
+        effects(),
+        super::contact::ContactShadows::default(),
+        contrast(),
+    )
+}
+
+pub(super) fn effects() -> (ChromaticAberration, Vignette) {
     (
         ChromaticAberration {
             intensity: ABERRATION,
@@ -44,8 +51,6 @@ pub fn lens() -> impl Bundle {
             smoothness: 2.5,
             ..default()
         },
-        super::contact::ContactShadows::default(),
-        contrast(),
     )
 }
 
@@ -79,6 +84,7 @@ pub fn sway(time: f32, transform: &mut Transform) {
 
 #[derive(Component)]
 struct Dust {
+    index: usize,
     at: Vec3,
     drift: Vec3,
     phase: f32,
@@ -92,21 +98,6 @@ fn noise(i: usize, channel: u32) -> f32 {
     (x ^ (x >> 16)) as f32 / u32::MAX as f32
 }
 
-const DUST_LEVELS: usize = 8;
-#[derive(Resource)]
-struct DustLooks([Handle<StandardMaterial>; DUST_LEVELS]);
-#[derive(Resource, Default)]
-struct DustField {
-    generation: Option<(u32, doppely::map::wire::MapDigest)>,
-    lights: Option<super::light::DustLights>,
-}
-fn refresh_dust_lights(source: Res<SceneSource>, mut field: ResMut<DustField>) {
-    if source.key == field.generation {
-        return;
-    }
-    field.generation = source.key;
-    field.lights = source.world.as_ref().map(super::light::DustLights::new);
-}
 fn spawn_dust(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -114,17 +105,13 @@ fn spawn_dust(
 ) {
     let mesh = meshes.add(Sphere::new(0.0035).mesh().uv(6, 4));
     // It only ever adds light: a speck never darkens what is behind it.
-    let palette = std::array::from_fn::<_, DUST_LEVELS, _>(|i| {
-        materials.add(StandardMaterial {
-            base_color: Color::srgba(0.5, 0.47, 0.4, (i + 1) as f32 / DUST_LEVELS as f32),
-            unlit: true,
-            fog_enabled: false,
-            alpha_mode: AlphaMode::Add,
-            ..default()
-        })
+    let material = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.5, 0.47, 0.4),
+        unlit: true,
+        fog_enabled: false,
+        alpha_mode: AlphaMode::Add,
+        ..default()
     });
-    let material = palette[DUST_LEVELS - 1].clone();
-    commands.insert_resource(DustLooks(palette));
     for i in 0..DUST_COUNT {
         let drift = Vec3::new(noise(i, 4), noise(i, 5), noise(i, 6)) - 0.5;
         commands.spawn((
@@ -133,6 +120,7 @@ fn spawn_dust(
             Transform::from_scale(Vec3::splat(0.6 + noise(i, 7) * 1.2)),
             Visibility::Hidden,
             Dust {
+                index: i,
                 at: DUST * Vec3::new(noise(i, 1), noise(i, 2), noise(i, 3)),
                 drift: drift * Vec3::new(0.05, 0.02, 0.05),
                 phase: noise(i, 8) * TAU,
@@ -143,31 +131,28 @@ fn spawn_dust(
 
 fn float_dust(
     time: Res<Time>,
+    graphics: Option<Res<super::graphics::GraphicsSettings>>,
     cameras: Query<&Transform, (With<WorldCamera>, Without<Dust>)>,
-    mut dust: Query<(
-        &mut Dust,
-        &mut Transform,
-        &mut Visibility,
-        &mut MeshMaterial3d<StandardMaterial>,
-    )>,
-    light: Res<DustField>,
-    looks: Res<DustLooks>,
-    days: Query<&doppely::day::Day>,
-    mut reference: Local<Option<bool>>,
-    mut log_at: Local<f32>,
+    mut dust: Query<(&mut Dust, &mut Transform, &mut Visibility)>,
 ) {
     let eye = (cameras.iter().next())
         .map(|at| at.translation)
         .filter(|eye| eye.y < 3.0);
     let (t, step) = (time.elapsed_secs(), time.delta_secs());
-    let reference = *reference.get_or_insert_with(|| {
-        doppely::perf::enabled() && std::env::args_os().any(|a| a == "--perf-dust-reference")
-    });
-    let powered = days.iter().all(|day| day.repair.is_none());
-    let mut lit = 0usize;
-    for (mut speck, mut place, mut seen, mut material) in &mut dust {
+    for (mut speck, mut place, mut seen) in &mut dust {
+        let allowed = graphics
+            .as_ref()
+            .is_none_or(|s| speck.index < s.dust as usize);
+        let wanted = if eye.is_some() && allowed {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+        seen.set_if_neq(wanted);
+        if !allowed {
+            continue;
+        }
         let Some(eye) = eye else {
-            seen.set_if_neq(Visibility::Hidden);
             continue;
         };
         let swirl = Vec3::new(
@@ -180,28 +165,7 @@ fn float_dust(
         let corner = Vec3::new(eye.x - DUST.x / 2.0, 0.05, eye.z - DUST.z / 2.0);
         let mut at = corner + (speck.at - corner).rem_euclid(DUST);
         at.y = 0.05 + speck.at.y;
-        let intensity = if reference {
-            1.0
-        } else if powered {
-            light.lights.as_ref().map_or(0.0, |field| field.at(at))
-        } else {
-            0.0
-        };
-        if intensity < 0.04 {
-            seen.set_if_neq(Visibility::Hidden);
-            continue;
-        }
-        lit += 1;
-        let tier = ((intensity * DUST_LEVELS as f32).ceil() as usize).clamp(1, DUST_LEVELS) - 1;
-        if material.0 != looks.0[tier] {
-            material.0 = looks.0[tier].clone();
-        }
-        seen.set_if_neq(Visibility::Inherited);
         place.translation = at;
-    }
-    if doppely::perf::enabled() && t - *log_at >= 10.0 {
-        *log_at = t;
-        println!("DUST_DIAG illuminated={lit} total={DUST_COUNT} powered={powered}");
     }
 }
 
@@ -277,6 +241,7 @@ mod tests {
         let lamp = |x: f32, dead| Lamp {
             at: Vec3::new(x, 2.86, 0.0),
             color: Vec3::ONE,
+            strength: 1.0,
             along_x: true,
             dead,
         };

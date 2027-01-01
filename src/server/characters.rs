@@ -131,7 +131,9 @@ pub fn spawn(
     mind: impl Fn(f32, f32) -> npc::brain::Brain,
     rng: &mut impl rand::Rng,
 ) {
-    let points = world.spawns.iter().filter(|s| s.room == BARRACKS);
+    let mut points: Vec<_> = world.spawns.iter().filter(|s| s.room == BARRACKS).collect();
+    // Shuffle all ten doors anew every morning, without bias from yesterday or roles.
+    points.shuffle(rng);
     let people = (members.iter())
         .filter(|&&(_, id)| !lost(id))
         .map(|&(link, id)| (Some(link), id));
@@ -419,7 +421,7 @@ mod tests {
             // The laboratory's points come first, as in a real world.
             spawns: (0..8)
                 .map(|k| point(doppely::map::scene::LABORATORY, k))
-                .chain((0..8).map(|k| point(BARRACKS, k)))
+                .chain((0..10).map(|k| point(BARRACKS, k)))
                 .collect(),
             ..default()
         }
@@ -577,7 +579,7 @@ mod tests {
     fn places_do_not_follow_the_order_of_joining() {
         let world = world();
         let mut first = std::collections::BTreeSet::new();
-        for seed in 0..40 {
+        for seed in 0..200 {
             let mut app = App::new();
             let members: Vec<_> = (1..=8)
                 .map(|id| (app.world_mut().spawn_empty().id(), id))
@@ -604,6 +606,64 @@ mod tests {
             );
         }
         assert_eq!(first, (1..=8).collect());
+    }
+
+    #[test]
+    fn ten_doors_are_used_randomly_including_repeats() {
+        let world = world();
+        let points: Vec<_> = world
+            .spawns
+            .iter()
+            .filter(|s| s.room == BARRACKS)
+            .map(|p| Pose::spawn(p).position.0)
+            .collect();
+        let mut rng = StdRng::seed_from_u64(113);
+        let mut seen: [std::collections::HashSet<usize>; 8] =
+            std::array::from_fn(|_| std::collections::HashSet::new());
+        let mut last = [usize::MAX; 8];
+        let mut repeats = 0;
+        for _ in 0..200 {
+            // A fresh lightyear-free test world, as in the other spawn tests.
+            let mut app = App::new();
+            let members: Vec<_> = (1..=8)
+                .map(|id| (app.world_mut().spawn_empty().id(), id))
+                .collect();
+            spawn(
+                &mut app.world_mut().commands(),
+                &world,
+                &members,
+                None,
+                |_| false,
+                mind,
+                &mut rng,
+            );
+            app.world_mut().flush();
+            let bodies: Vec<_> = app
+                .world_mut()
+                .query::<(Entity, &Owner, &Position)>()
+                .iter(app.world())
+                .map(|(e, owner, at)| {
+                    (
+                        e,
+                        owner.0 as usize - 1,
+                        points.iter().position(|p| *p == at.0).unwrap(),
+                    )
+                })
+                .collect();
+            assert_eq!(bodies.len(), 8);
+            let mut used = std::collections::HashSet::new();
+            for (_, id, point) in bodies {
+                assert!(used.insert(point));
+                seen[id].insert(point);
+                repeats += usize::from(last[id] == point);
+                last[id] = point;
+            }
+        }
+        assert!(seen.iter().all(|doors| doors.len() == 10));
+        assert!(
+            (90..240).contains(&repeats),
+            "{repeats} repeats in 1592 assignments"
+        );
     }
 
     fn sequence(

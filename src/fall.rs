@@ -72,6 +72,32 @@ impl Fall {
                 }
             }
         }
+        // A rare cramped corner: the ordinary coarse search missed a collision-free pose.
+        // Try a finer lattice only in that case, with a small additional stagger if unavoidable.
+        if best.0 >= BLOCKED {
+            let mut candidates = Vec::new();
+            for turn in (-15..=16).map(|n| n as f32 * std::f32::consts::PI / 16.0) {
+                for front in [false, true] {
+                    for radius in 0..=13 {
+                        let far = radius as f32 * 0.1;
+                        for n in 0..16 {
+                            let aside =
+                                Quat::from_rotation_y(n as f32 * std::f32::consts::TAU / 16.0)
+                                    * Vec3::X
+                                    * far;
+                            let cost = turn.abs() + 1.5 * far + if front { 0.05 } else { 0.0 };
+                            candidates.push((cost, Self { front, turn, aside }));
+                        }
+                    }
+                }
+            }
+            candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for (_, fall) in candidates {
+                if near.free(at, fall.aside) && fall.points(at, yaw).all(|p| !near.hit(p)) {
+                    return fall;
+                }
+            }
+        }
         best.1
     }
 
@@ -129,7 +155,7 @@ impl Obstacles {
             let (min, max) = (b.world_min(), b.world_max());
             let level = matches!(b.kind, BoxKind::Floor | BoxKind::Ceiling);
             let away = at.clamp(min, max).with_y(at.y).distance(at);
-            !level && min.y < TALL && away < 3.0
+            !level && min.y < TALL && away < 3.5
         });
         Self(boxes)
     }

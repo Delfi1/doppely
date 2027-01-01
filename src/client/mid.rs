@@ -9,7 +9,20 @@ use bevy_react::surface::{SurfacePointer, SurfacePointerRay, SurfaceSpec, Surfac
 use doppely::day::Stance;
 
 const TARGET: &str = "mid.local";
-const LAYER: usize = 21;
+pub(crate) const LAYER: usize = 21;
+const FOREGROUND_FOV: f32 = std::f32::consts::FRAC_PI_4;
+
+/// A small, full employee near the top left, facing the viewer rather than the camera
+/// looking from inside the suit. All measurements are in foreground camera space.
+pub(crate) fn gesture_preview_transform(aspect: f32) -> Transform {
+    let aspect = aspect.max(0.35);
+    let distance = 2.2;
+    let half_height = distance * (FOREGROUND_FOV / 2.0).tan();
+    let scale = 0.30 * (aspect / (4.0 / 3.0)).min(1.0);
+    Transform::from_xyz(-half_height * aspect * 0.74, half_height * 0.50, -distance)
+        .with_rotation(Quat::from_rotation_y(std::f32::consts::PI - 0.26))
+        .with_scale(Vec3::splat(scale))
+}
 #[derive(Component)]
 struct MidCamera;
 #[derive(Component)]
@@ -50,6 +63,10 @@ fn setup(
     commands.spawn((
         MidCamera,
         Camera3d::default(),
+        Projection::Perspective(PerspectiveProjection {
+            fov: FOREGROUND_FOV,
+            ..default()
+        }),
         Camera {
             order: 1,
             clear_color: ClearColorConfig::None,
@@ -155,28 +172,50 @@ fn setup(
 fn raise(
     time: Res<Time>,
     play: Res<Play>,
-    own: Query<&Stance, Own>,
+    own: Query<(&Stance, Option<&doppely::gesture::Gesture>), Own>,
     window: Query<&Window, With<PrimaryWindow>>,
     mut phase: Local<f32>,
     mut camera: Query<(&mut Camera, &GlobalTransform), With<MidCamera>>,
     mut arm: Query<(&mut Transform, &mut Visibility), With<Arm>>,
     mut ray: ResMut<SurfacePointerRay>,
     film: Option<Res<film::Film>>,
+    wheel: Option<Res<super::wheel::Wheel>>,
+    employee: Option<Res<super::employee::Employee>>,
+    graphics: Option<Res<super::graphics::GraphicsSettings>>,
 ) {
     let (Ok((mut camera, global)), Ok((mut transform, mut visibility)), Ok(window)) =
         (camera.single_mut(), arm.single_mut(), window.single())
     else {
         return;
     };
-    let eligible = play.view == View::Body && (play.captured || film.is_some()) && !own.is_empty();
-    let open = eligible && own.iter().any(|s| s.screen && !s.down);
+    let diagnostic = play.view == View::Spectator;
+    let eligible =
+        (play.view == View::Body && (play.captured || film.is_some()) && !own.is_empty())
+            || (diagnostic && play.captured);
+    let open = eligible
+        && if diagnostic {
+            play.debug_mid
+        } else {
+            own.iter().any(|(s, _)| s.screen && !s.down)
+        };
     *phase = if eligible {
         (*phase + time.delta_secs() * if open { 4.6 } else { -6.25 }).clamp(0., 1.)
     } else {
         0.
     };
     let active = *phase > 0.;
-    camera.is_active = active;
+    let gesturing = employee.as_ref().is_some_and(|model| model.drawn())
+        && own.iter().any(|(s, g)| {
+            super::play::gesture_preview_allowed(
+                graphics.as_ref().is_none_or(|s| s.gesture_preview),
+                &play,
+                wheel.as_ref().is_some_and(|w| w.open),
+                film.is_some(),
+                Some(s),
+                g,
+            )
+        });
+    camera.is_active = active || gesturing;
     *visibility = if active {
         Visibility::Inherited
     } else {
@@ -202,4 +241,25 @@ fn raise(
     )
     .with_scale(Vec3::splat(scale))
     .with_rotation(Quat::from_rotation_z((1. - t) * 0.43 + sway));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_faces_the_viewer_and_fits_common_aspects() {
+        for aspect in [0.75, 1.0, 4.0 / 3.0, 16.0 / 9.0, 21.0 / 9.0] {
+            let at = gesture_preview_transform(aspect);
+            assert!((at.rotation * Vec3::NEG_Z).z > 0.9);
+            let half = (-at.translation.z) * (FOREGROUND_FOV / 2.0).tan();
+            assert!(at.translation.x / (half * aspect) < -0.70);
+            assert!(at.translation.y / half > 0.45);
+            // Bound the nominal 0.8 x 1.1 model extents about its center,
+            // including the reduced scale on narrow displays.
+            assert!(at.translation.x.abs() + 0.8 * at.scale.x < half * aspect);
+            assert!(at.translation.y.abs() + 1.1 * at.scale.y < half);
+            assert!(at.scale.x <= 0.30 && at.translation.z < -1.5);
+        }
+    }
 }

@@ -256,8 +256,9 @@ fn unpack(
                         return Some(Handle::clone(known));
                     }
                     let mut material = standard_material_from_gltf_material(paints.get(handle)?);
-                    if let (Some(bytes), Some(original)) =
-                        (selected_atlas(group), material.base_color_texture.as_mut())
+                    if paint == "atlas"
+                        && let (Some(bytes), Some(original)) =
+                            (selected_atlas(group), material.base_color_texture.as_mut())
                     {
                         let replacement = atlases.entry(group).or_insert_with(|| {
                             let sampler = images

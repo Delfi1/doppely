@@ -15,8 +15,10 @@ mod contact;
 mod employee;
 mod exit;
 mod film;
+mod graphics;
 mod headless;
 mod light;
+mod menu;
 mod mid;
 mod models;
 mod play;
@@ -167,6 +169,7 @@ struct LobbyAction {
 
 #[react_event(name = "lobby.state")]
 struct LobbyView {
+    dev_spectator: bool,
     me: u32,
     host: Option<u32>,
     players: Vec<u32>,
@@ -382,6 +385,7 @@ fn show_lobby(
         ServerState::Ended => {}
     }
     events.send(&LobbyView {
+        dev_spectator: info.dev_spectator,
         me,
         host: info.host,
         players: info.players.clone(),
@@ -544,12 +548,8 @@ fn network(app: &mut App) {
 struct FpsCounter;
 
 fn setup_ui_camera(mut commands: Commands) {
-    let mut camera = commands.spawn((Camera2d, IsDefaultUiCamera));
-    if !(doppely::perf::enabled() && std::env::args_os().any(|a| a == "--perf-ui-reference")) {
-        // HUD does not render world meshes. Keep the same MSAA as the world camera:
-        // mixed sample counts on the shared target leave a stale composited frame.
-        camera.insert(bevy::camera::visibility::RenderLayers::none());
-    }
+    commands.spawn((Camera2d, IsDefaultUiCamera));
+
     commands.spawn((
         FpsCounter,
         Text::new("FPS: —"),
@@ -594,20 +594,26 @@ fn register_react_bindings(app: &mut App) {
     app.add_react_event::<LobbyView>();
     app.add_react_event::<SceneView>();
     app.add_react_event::<play::PlayState>();
+    app.add_react_event::<play::SpectatorState>();
     app.add_react_event::<work::WorkState>();
     app.add_react_event::<work::DayState>();
     app.add_react_event::<wheel::WheelState>();
     sound::register_react_bindings(app);
+    graphics::register_react_bindings(app);
 }
 
-/// The game window. Measurement runs (`--perf`) switch vertical sync off and may fix the
-/// size and position with `--window WxH[+X+Y]` (physical pixels).
+/// The game window. Vertical sync is disabled by default; `--vsync` or the
+/// diagnostic `--perf-vsync` opts back in. Measurement runs can fix window size.
 fn window_plugin() -> WindowPlugin {
     let mut window = Window::default();
+    graphics::GraphicsSettings::load().apply_window(&mut window, true);
+    let vsync = std::env::args_os().any(|arg| arg == "--vsync" || arg == "--perf-vsync");
+    if vsync {
+        window.present_mode = bevy::window::PresentMode::AutoVsync;
+    } else if doppely::perf::enabled() {
+        window.present_mode = bevy::window::PresentMode::AutoNoVsync;
+    }
     if doppely::perf::enabled() {
-        if !std::env::args_os().any(|arg| arg == "--perf-vsync") {
-            window.present_mode = bevy::window::PresentMode::AutoNoVsync;
-        }
         if std::env::args_os().any(|arg| arg == "--perf-mailbox") {
             window.present_mode = bevy::window::PresentMode::Mailbox;
         }
@@ -615,6 +621,7 @@ fn window_plugin() -> WindowPlugin {
             window.desired_maximum_frame_latency = std::num::NonZeroU32::new(1);
         }
         if let Some((w, h, pos)) = doppely::perf::window_geometry() {
+            window.mode = bevy::window::WindowMode::Windowed;
             window.resolution =
                 bevy::window::WindowResolution::new(w, h).with_scale_factor_override(1.0);
             if let Some((x, y)) = pos {
@@ -787,9 +794,11 @@ fn main() -> std::io::Result<()> {
         .add_systems(Update, update_fps);
     // Stage 3.7: the map scene under the UI, window client only.
     app.add_plugins((
+        graphics::GraphicsPlugin,
         models::ModelsPlugin,
         employee::EmployeePlugin,
         scene::ScenePlugin,
+        menu::MenuPlugin,
         portal::PortalPlugin,
         light::LightPlugin,
         air::AirPlugin,
@@ -803,11 +812,7 @@ fn main() -> std::io::Result<()> {
     ))
     .insert_resource(GlobalAmbientLight {
         color: Color::WHITE,
-        brightness: if light::dark_requested() {
-            170.0
-        } else {
-            260.0
-        },
+        brightness: 260.0,
         affects_lightmapped_meshes: true,
     })
     .add_systems(

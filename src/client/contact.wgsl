@@ -4,18 +4,18 @@ struct Eye {
     height: f32,
     radius: f32,
     strength: f32,
+    samples: f32,
 }
 
 // `contact.rs` makes a second shader of this one for a depth with several samples.
-@group(0) @binding(0) var depth: texture_2d<f32>;
+@group(0) @binding(0) var depth: texture_depth_2d;
 @group(0) @binding(1) var<uniform> eye: Eye;
 @group(0) @binding(2) var shade: texture_2d<f32>;
 
-const COUNT: i32 = 18;
 
 // Metres ahead of the eye. The far end of the depth is nought.
 fn ahead(at: vec2<i32>) -> f32 {
-    return textureLoad(depth, at, 0).r;
+    return eye.near / max(textureLoad(depth, at, 0), 0.00001);
 }
 
 fn place(at: vec2<i32>, size: vec2<f32>) -> vec3<f32> {
@@ -55,9 +55,10 @@ fn look(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let turn = f32((cell.x * 5u + cell.y * 11u + (cell.x ^ cell.y) * 3u) % 16u) / 16.0;
     let wide = eye.radius * eye.radius;
     let skin = 0.012 - 0.004 * p.z;
+    let count = max(1, i32(eye.samples));
     var sum = 0.0;
-    for (var i = 0; i < COUNT; i++) {
-        let part = (f32(i) + 0.5 + turn * 0.5) / f32(COUNT);
+    for (var i = 0; i < count; i++) {
+        let part = (f32(i) + 0.5 + turn * 0.5) / f32(count);
         let angle = (f32(i) * 0.381966 + turn) * 6.2831853;
         // Denser near by: that is where things touch.
         let off = vec2<f32>(cos(angle), sin(angle)) * reach * part * part + 0.5;
@@ -69,7 +70,7 @@ fn look(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         let above = max(dot(way, normal) - skin, 0.0);
         sum += fade * fade * above / sqrt(far + 0.0001);
     }
-    let open = 1.0 - eye.strength * sum / f32(COUNT) * 2.0;
+    let open = 1.0 - eye.strength * sum / f32(count) * 2.0;
     return vec4<f32>(clamp(open, 0.0, 1.0));
 }
 

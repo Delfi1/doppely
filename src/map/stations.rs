@@ -344,11 +344,7 @@ const EXTRAS: [(u8, Counts, Counts); 12] = {
             &[],
             &[(Crates, 1), (GasRack, 1), (Barrels, 1), (Cabinet, 1)],
         ),
-        (
-            room::BARRACKS,
-            &[(MessTable, 2)],
-            &[(Bunk, 6), (Lockers, 3), (Cabinet, 1), (Desk, 1)],
-        ),
+        (room::BARRACKS, &[], &[(Lockers, 2), (Cabinet, 1)]),
         (
             room::MEDICAL,
             &[],
@@ -630,6 +626,35 @@ impl Floor<'_> {
         let mut out = Vec::new();
         for side in [Side::MinY, Side::MaxX, Side::MaxY, Side::MinX] {
             for (line, from, to) in self.runs(side) {
+                if kind == StationKind::Capsule {
+                    let glass: Vec<_> = self
+                        .map
+                        .barriers
+                        .iter()
+                        .filter(|b| {
+                            b.room == self.room.id && b.kind == super::BarrierKind::ArmoredGlass
+                        })
+                        .collect();
+                    if !glass.is_empty()
+                        && !glass.iter().any(|b| {
+                            b.segment.edges().flatten().any(|(cell, edge)| {
+                                let (x, y) = (i64::from(cell.x), i64::from(cell.y));
+                                let (plane, at) = match edge {
+                                    Side::MinX => (x * CELL, y * CELL),
+                                    Side::MaxX => ((x + 1) * CELL, y * CELL),
+                                    Side::MinY => (y * CELL, x * CELL),
+                                    Side::MaxY => ((y + 1) * CELL, x * CELL),
+                                };
+                                (side == edge || side == edge.opposite())
+                                    && plane == line
+                                    && at >= from
+                                    && at < to
+                            })
+                        })
+                    {
+                        continue;
+                    }
+                }
                 let (first, last) = (from + wall + half + 50, to - wall - half - 50);
                 for i in 0.. {
                     let along = first + i * STEP_MM;
@@ -1025,7 +1050,23 @@ fn furnish(floor: &Floor, wanted: &[StationKind]) -> Option<Vec<Station>> {
         for (i, places) in places.iter().enumerate() {
             // Equal things go side by side, different ones to other walls when possible.
             let same = i > 0 && wanted[i] == wanted[i - 1];
-            let from = if attempt + 1 == TRIES {
+            let from = if wanted[i] == StationKind::Capsule && attempt == 0 {
+                // In the small observation bay the attached capsule must not leave a
+                // dead-end pocket against either side wall. Prefer the middle of the glass.
+                let r = floor.room.rect;
+                places
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, s)| match s.facing {
+                        Side::MinY | Side::MaxY => (i64::from(s.x)
+                            - (i64::from(r.x) * CELL + i64::from(r.width) * CELL / 2))
+                            .abs(),
+                        Side::MinX | Side::MaxX => (i64::from(s.y)
+                            - (i64::from(r.y) * CELL + i64::from(r.depth) * CELL / 2))
+                            .abs(),
+                    })
+                    .map_or(0, |(index, _)| index)
+            } else if attempt + 1 == TRIES {
                 0
             } else {
                 (salt + attempt * 5 + i * 11) % places.len().max(1)

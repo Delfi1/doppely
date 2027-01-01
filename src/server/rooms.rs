@@ -421,7 +421,7 @@ mod tests {
         (2, Room::MainExit, 6, 5),
         (3, Room::MainLaboratory, 15, 15),
         (4, Room::MainLaboratoryStorage, 8, 5),
-        (5, Room::Barracks, 15, 10),
+        (5, Room::Barracks, 15, 6),
         (6, Room::MedicalOffice, 8, 6),
         (7, Room::Containment, 7, 5),
         (8, Room::Warehouse, 10, 5),

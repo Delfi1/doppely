@@ -30,10 +30,23 @@ pub struct Lamp {
     pub at: Vec3,
     /// Linear colour times strength.
     pub color: Vec3,
+    /// Relative power for consistent baked, real-time and emergency lights.
+    pub strength: f32,
     /// Its tubes run along X.
     pub along_x: bool,
     /// Broken: it hangs there and gives nothing.
     pub dead: bool,
+}
+
+/// Preserve the three welcoming spaces at their old level; lower the lamp output elsewhere.
+// Keep the baked twilight floor unchanged so unlit corners remain navigable.
+fn room_strength(owner: Owner) -> f32 {
+    match owner {
+        Owner::Room(room::LABORATORY | room::MEDICAL | room::RECREATION) => 1.0,
+        Owner::Room(room::CONTAINMENT) => 0.72,
+        Owner::Room(_) => 0.65,
+        _ => 0.38,
+    }
 }
 
 fn tone(owner: Owner) -> Vec3 {
@@ -87,7 +100,8 @@ pub fn lamps(world: &WorldDescription) -> Vec<Lamp> {
             }
             out.push(Lamp {
                 at,
-                color: tone(owner),
+                color: tone(owner) * room_strength(owner),
+                strength: room_strength(owner),
                 along_x: size.x >= size.z,
                 dead: !inside && chance(at) % 6 == 0,
             });
@@ -98,19 +112,11 @@ pub fn lamps(world: &WorldDescription) -> Vec<Lamp> {
 
 /// What is left where no lamp reaches.
 const DUSK: Vec3 = Vec3::new(0.12, 0.135, 0.15);
-const DARK_DUSK: Vec3 = Vec3::new(0.075, 0.085, 0.095);
-
-pub(super) fn dark_requested() -> bool {
-    !(doppely::perf::enabled() && std::env::args_os().any(|a| a == "--perf-light-reference"))
-}
 
 /// The light of all lamps on what stands still.
 pub struct Glow {
     /// With the boxes that can stand between it and something it reaches.
     lamps: Vec<(Lamp, Vec<(Vec3, Vec3)>)>,
-    dusk: Vec3,
-    bounce: f32,
-    blocked_bounce: f32,
 }
 
 impl Glow {
@@ -133,11 +139,7 @@ impl Glow {
                 .filter(|&(min, max)| lamp.at.distance(lamp.at.clamp(min, max)) < REACH)
                 .collect()
         };
-        let dark = dark_requested();
         Self {
-            dusk: if dark { DARK_DUSK } else { DUSK },
-            bounce: if dark { 0.065 } else { 0.10 },
-            blocked_bounce: if dark { 0.022 } else { 0.035 },
             lamps: (lamps(world).into_iter())
                 .filter(|lamp| !lamp.dead)
                 .map(|lamp| {
@@ -151,7 +153,7 @@ impl Glow {
     /// Linear colour of the light on a face.
     pub fn at(&self, p: Vec3, normal: Vec3) -> [f32; 4] {
         // Never quite black.
-        let mut light = self.dusk;
+        let mut light = DUSK;
         let from = p + normal * 0.06;
         for (lamp, boxes) in &self.lamps {
             let way = lamp.at - from;
@@ -165,7 +167,7 @@ impl Glow {
             let strength = edge * edge * 7.2 / (1.0 + far * far * 0.42);
             // Straight on it, and what the room throws back.
             let straight = way.dot(normal).max(0.0) / far.max(0.01);
-            let gained = strength * (0.95 * straight * down * down * down + self.bounce);
+            let gained = strength * (0.95 * straight * down * down * down + 0.10);
             if gained < 0.01 {
                 continue;
             }
@@ -174,11 +176,7 @@ impl Glow {
             let mut part = gained;
             for &(min, max) in boxes {
                 if ray_box(from, way, min, max).is_some_and(|t| t < 1.0) {
-                    part = if max.y > 2.9 {
-                        0.0
-                    } else {
-                        strength * self.blocked_bounce
-                    };
+                    part = if max.y > 2.9 { 0.0 } else { strength * 0.035 };
                     if part == 0.0 {
                         break;
                     }
@@ -204,6 +202,8 @@ impl Plugin for LightPlugin {
             (
                 hang.run_if(models::settled).after(super::scene::sync_scene),
                 dim,
+                beam_visibility.after(dim).after(hang),
+                potato_decor.after(hang),
                 haze,
                 turn_fans,
             ),
@@ -215,94 +215,16 @@ impl Plugin for LightPlugin {
 #[derive(Component)]
 struct Bulb {
     full: Color,
+    strength: f32,
 }
 
 /// The tubes of the lamps that work and the rays under them: gone without electricity.
 #[derive(Component)]
 struct Tube;
+#[derive(Component)]
+struct Beam;
 
 const BULB: f32 = 150_000.0;
-/// Spatial index of only the lights whose visible shafts can reach a particle.
-/// The grid is built once per map. A particle checks a local list of lamps,
-// not every lamp or box in the base.
-pub struct DustLights {
-    glow: Glow,
-    cells: std::collections::HashMap<IVec2, Vec<usize>>,
-}
-fn dust_cell(p: Vec3) -> IVec2 {
-    (p.xz() / 2.0).floor().as_ivec2()
-}
-
-// Match the outermost shell in air::rays: rectangular tube widening down to
-// 2.5 m below the fixture, fading at its edges and along its length.
-fn shaft_light(lamp: &Lamp, at: Vec3) -> f32 {
-    let down = (2.88 - at.y) / 2.5;
-    if !(0.0..1.0).contains(&down) {
-        return 0.0;
-    }
-    let long = 0.58 + 0.62 * down;
-    let wide = 0.13 + 0.75 * down;
-    let local = (at - lamp.at).abs();
-    let (a, b) = if lamp.along_x {
-        (local.x, local.z)
-    } else {
-        (local.z, local.x)
-    };
-    let side = (1.0 - (a / long).max(b / wide)).clamp(0.0, 1.0);
-    if side == 0.0 {
-        return 0.0;
-    }
-    let edge = side * side * (3.0 - 2.0 * side);
-    let axial = if down < 0.35 {
-        1.0 - 0.5 * down / 0.35
-    } else if down < 0.7 {
-        0.5 - 0.34 * (down - 0.35) / 0.35
-    } else {
-        0.16 * (1.0 - down) / 0.3
-    };
-    edge * axial
-}
-impl DustLights {
-    pub fn new(world: &WorldDescription) -> Self {
-        Self::from_glow(Glow::new(world))
-    }
-    fn from_glow(glow: Glow) -> Self {
-        let mut cells = std::collections::HashMap::<IVec2, Vec<usize>>::new();
-        for (i, (lamp, _)) in glow.lamps.iter().enumerate() {
-            let min = dust_cell(lamp.at - Vec3::splat(1.25));
-            let max = dust_cell(lamp.at + Vec3::splat(1.25));
-            for x in min.x..=max.x {
-                for y in min.y..=max.y {
-                    cells.entry(IVec2::new(x, y)).or_default().push(i);
-                }
-            }
-        }
-        Self { glow, cells }
-    }
-    pub fn at(&self, p: Vec3) -> f32 {
-        let Some(indices) = self.cells.get(&dust_cell(p)) else {
-            return 0.0;
-        };
-        let mut light = 0.0f32;
-        for &i in indices {
-            let (lamp, boxes) = &self.glow.lamps[i];
-            let brightness = shaft_light(lamp, p);
-            if brightness <= light {
-                continue;
-            }
-            let way = lamp.at - p;
-            if boxes
-                .iter()
-                .any(|&(min, max)| ray_box(p, way, min, max).is_some_and(|t| t < 0.98))
-            {
-                continue;
-            }
-            light = brightness;
-        }
-        light
-    }
-}
-
 /// Of the emergency light.
 const RED: Color = Color::linear_rgb(1.0, 0.12, 0.08);
 
@@ -311,7 +233,7 @@ fn hang(
     source: Res<SceneSource>,
     models: Res<Models>,
     mut done: Local<Option<u32>>,
-    mut looks: Local<Option<[Handle<StandardMaterial>; 4]>>,
+    mut looks: Local<Option<[Handle<StandardMaterial>; 5]>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut commands: Commands,
@@ -325,13 +247,14 @@ fn hang(
         return;
     };
     let tag = SceneItem { generation };
-    let [lit, out, red, screen] = looks
+    let [lit, out, red, screen, dim_lit] = looks
         .get_or_insert_with(|| {
             [
                 Color::srgb(1.0, 0.98, 0.92),
                 Color::srgb(0.12, 0.12, 0.12),
                 Color::srgb(0.85, 0.1, 0.06),
                 Color::srgb(0.42, 0.66, 0.6),
+                Color::srgb(0.79, 0.77, 0.72),
             ]
             .map(|base_color| {
                 materials.add(StandardMaterial {
@@ -346,7 +269,9 @@ fn hang(
         // The models look along +Z and stand on the middle of their base.
         let turn = Quat::from_rotation_y(f32::atan2(looks.x, looks.z));
         let place = Transform::from_translation(at).with_rotation(turn);
-        let root = commands.spawn((place, Visibility::default(), tag)).id();
+        let root = commands
+            .spawn((place, Visibility::default(), tag, DecorOnly))
+            .id();
         if thing.0 == "cei_fan" {
             commands.entity(root).insert(Fan);
         }
@@ -373,6 +298,7 @@ fn hang(
         Transform::IDENTITY,
         everywhere,
         Tube,
+        Beam,
         tag,
     ));
     for lamp in shining {
@@ -388,6 +314,7 @@ fn hang(
             let shines = piece.paint == "lamp";
             let material = match (shines, lamp.dead) {
                 (false, _) => piece.material.clone(),
+                (true, false) if lamp.strength < 1.0 => dim_lit.clone(),
                 (true, false) => lit.clone(),
                 (true, true) => out.clone(),
             };
@@ -402,18 +329,22 @@ fn hang(
             }
         }
         if !lamp.dead {
-            let full = Color::linear_rgb(lamp.color.x, lamp.color.y, lamp.color.z);
+            let color = lamp.color / lamp.strength;
+            let full = Color::linear_rgb(color.x, color.y, color.z);
             commands.spawn((
                 PointLight {
                     color: full,
-                    intensity: BULB,
+                    intensity: BULB * lamp.strength,
                     range: REACH * 0.8,
                     shadow_maps_enabled: false,
                     ..default()
                 },
                 // Lower than the tubes: whoever stands under it is lit from the side too.
                 Transform::from_translation(lamp.at - Vec3::Y * 0.25),
-                Bulb { full },
+                Bulb {
+                    full,
+                    strength: lamp.strength,
+                },
                 tag,
             ));
         }
@@ -562,25 +493,23 @@ const ON_FLOORS: [Trinket; 4] = [
     Trinket("flo_drain", 0.0, [0.5, 0.5, 0.015], CLEAN),
 ];
 
-const ON_CEILINGS: [Trinket; 2] = [
-    Trinket("cei_fan", 2.65, [1.2, 1.2, 0.35], HOME),
-    Trinket(
-        "cei_duct",
-        2.7,
-        [2.2, 0.5, 0.3],
-        &[
-            CORRIDOR,
-            room::ENGINEERING,
-            room::GENERATOR,
-            room::WAREHOUSE,
-            room::CONTAINMENT,
-            room::LABORATORY,
-            room::COMMS,
-            room::EXIT,
-            room::STORAGE,
-        ],
-    ),
-];
+const CEILING_FAN: Trinket = Trinket("cei_fan", 2.65, [1.2, 1.2, 0.35], HOME);
+const ON_CEILINGS: [Trinket; 1] = [Trinket(
+    "cei_duct",
+    2.7,
+    [2.2, 0.5, 0.3],
+    &[
+        CORRIDOR,
+        room::ENGINEERING,
+        room::GENERATOR,
+        room::WAREHOUSE,
+        room::CONTAINMENT,
+        room::LABORATORY,
+        room::COMMS,
+        room::EXIT,
+        room::STORAGE,
+    ],
+)];
 
 impl Trinket {
     fn belongs(&self, place: u8) -> bool {
@@ -670,7 +599,7 @@ fn on_walls(world: &WorldDescription) -> Vec<Hung> {
                 let from = middle + out_of * (out_of.abs().dot(half) - 0.4) + along * off;
                 let lot = chance(from + out_of) as usize;
                 // Some of the wall stays bare.
-                if lot % 7 == 0 {
+                if lot % 3 == 0 {
                     continue;
                 }
                 let Some(t) = ahead(from, out_of) else {
@@ -688,14 +617,28 @@ fn on_walls(world: &WorldDescription) -> Vec<Hung> {
                         (at - side.abs()).min(deep - side.abs()),
                         at.max(deep) + side.abs(),
                     );
-                    // The same thing again only out of sight of the first.
-                    let apart = if place == CORRIDOR { 8.0 } else { 5.5 };
+                    // Leave empty stretches of wall. Fire equipment is infrastructure, not wallpaper:
+                    // a hose and extinguisher are alternatives within one safety coverage area.
+                    let safety = |name: &str| matches!(name, "fix_extinguisher" | "fix_hose");
+                    let utility = |name: &str| {
+                        name.starts_with("pip_") && !matches!(name, "pip_alarm" | "pip_shelf")
+                    };
+                    let apart = if place == CORRIDOR { 12.0 } else { 7.0 };
                     thing.belongs(place)
                         && same
                         && is_free(&taken, a.with_y(low), b.with_y(low + size[2]), 0.04)
                         && is_free(&solid, a.with_y(low), b.with_y(low + size[2]), -0.02)
                         && (out.iter()).all(|(other, p, _)| {
-                            other.0 != thing.0 || p.with_y(0.0).distance(at) > apart
+                            let distance = p.with_y(0.0).distance(at);
+                            if safety(thing.0) && safety(other.0) {
+                                distance >= 14.0
+                            } else if other.0 == thing.0 {
+                                distance >= if utility(thing.0) { 5.5 } else { apart }
+                            } else if utility(thing.0) || utility(other.0) {
+                                distance >= 0.9
+                            } else {
+                                distance >= if place == CORRIDOR { 3.2 } else { 1.8 }
+                            }
                         })
                 };
                 // What only this room has comes first, now and then.
@@ -784,16 +727,98 @@ fn scattered(
     out
 }
 
+/// Fans are placed along the centreline of each inhabited floor rectangle, never through
+/// partitions or walls. The full swept circle, not the current blade angle, must fit.
+fn ceiling_fans(world: &WorldDescription, taken: &mut Vec<(Vec3, Vec3)>) -> Vec<Hung> {
+    let mut out: Vec<Hung> = Vec::new();
+    let solid: Vec<_> = static_boxes(world)
+        .iter()
+        .filter(|b| {
+            matches!(
+                b.kind,
+                BoxKind::Wall
+                    | BoxKind::Partition
+                    | BoxKind::Glass
+                    | BoxKind::Jamb
+                    | BoxKind::Lintel
+                    | BoxKind::Chamfer
+                    | BoxKind::Station
+            )
+        })
+        .map(|b| (b.world_min(), b.world_max()))
+        .collect();
+    let radius = 0.85; // conservative radius including blade clearance
+    for slab in world.slabs.iter().filter(|s| s.level == Level::Floor) {
+        let Some(place) = place_of(slab.owner) else {
+            continue;
+        };
+        if !CEILING_FAN.belongs(place) {
+            continue;
+        }
+        let min = world_point(slab.x0 as i64, 0, slab.y0 as i64);
+        let max = world_point(slab.x1 as i64, 0, slab.y1 as i64);
+        let size = max - min;
+        if size.x.min(size.z) < 2.0 {
+            continue;
+        }
+        let axis = if size.x >= size.z { Vec3::X } else { Vec3::Z };
+        let length = size.dot(axis);
+        let count = (length / 5.0).round().max(1.0) as u32;
+        // A regular row. Try small offsets along (never across) the centreline when a lamp is in the way.
+        for i in 0..count {
+            let center =
+                (min + max) / 2.0 + axis * (length * ((i as f32 + 0.5) / count as f32 - 0.5));
+            for offset in [0.0, -0.75, 0.75, -1.5, 1.5, -2.0, 2.0] {
+                let at = (center + axis * offset).with_y(CEILING_FAN.1);
+                let half = Vec3::new(radius, 0.0, radius);
+                let a = at - half;
+                let b = at + half + Vec3::Y * CEILING_FAN.2[2];
+                if a.x < min.x + 0.1 || a.z < min.z + 0.1 || b.x > max.x - 0.1 || b.z > max.z - 0.1
+                {
+                    continue;
+                }
+                if !is_free(&solid, a, b, 0.05) || !is_free(taken, a, b, 0.1) {
+                    continue;
+                }
+                if out.iter().any(|(_, p, _)| p.distance(at) < 3.0) {
+                    continue;
+                }
+                taken.push((a, b));
+                out.push((&CEILING_FAN, at, Vec3::Z));
+                break;
+            }
+        }
+    }
+    out
+}
+
 fn trinkets(world: &WorldDescription) -> Vec<Hung> {
     let mut out = on_walls(world);
-    out.extend(scattered(world, &ON_FLOORS, 16.0, standing(world)));
-    let lamps = (lamps(world).iter())
+    out.extend(scattered(world, &ON_FLOORS, 35.0, standing(world)));
+    let mut ceiling_taken: Vec<_> = (lamps(world).iter())
         .map(|lamp| {
             let half = Vec3::new(0.75, 0.0, 0.75);
             ((lamp.at - half).with_y(2.0), (lamp.at + half).with_y(3.0))
         })
         .collect();
-    out.extend(scattered(world, &ON_CEILINGS, 22.0, lamps));
+    out.extend(ceiling_fans(world, &mut ceiling_taken));
+    ceiling_taken.extend(
+        static_boxes(world)
+            .iter()
+            .filter(|b| {
+                matches!(
+                    b.kind,
+                    BoxKind::Wall
+                        | BoxKind::Partition
+                        | BoxKind::Glass
+                        | BoxKind::Jamb
+                        | BoxKind::Lintel
+                        | BoxKind::Chamfer
+                )
+            })
+            .map(|b| (b.world_min(), b.world_max())),
+    );
+    out.extend(scattered(world, &ON_CEILINGS, 34.0, ceiling_taken));
     out
 }
 
@@ -825,7 +850,7 @@ fn dim(
     sun.illuminance = illuminance * part;
     for (mut light, bulb) in &mut bulbs {
         light.color = if dark { RED } else { bulb.full };
-        light.intensity = BULB * if dark { 0.3 } else { 1.0 };
+        light.intensity = BULB * bulb.strength * if dark { 0.3 } else { 1.0 };
     }
     for mut tube in &mut tubes {
         *tube = if dark {
@@ -846,6 +871,36 @@ fn dim(
     }
 }
 
+fn beam_visibility(
+    settings: Option<Res<super::graphics::GraphicsSettings>>,
+    days: Query<&Day>,
+    mut beams: Query<&mut Visibility, With<Beam>>,
+) {
+    let light = days.iter().all(|day| day.repair.is_none());
+    let visible = light && settings.as_ref().is_none_or(|s| s.shafts);
+    for mut beam in &mut beams {
+        beam.set_if_neq(if visible {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        });
+    }
+}
+#[derive(Component)]
+struct DecorOnly;
+fn potato_decor(
+    settings: Option<Res<super::graphics::GraphicsSettings>>,
+    mut decor: Query<&mut Visibility, With<DecorOnly>>,
+) {
+    let hidden = settings.as_ref().is_some_and(|s| s.potato);
+    for mut visibility in &mut decor {
+        visibility.set_if_neq(if hidden {
+            Visibility::Hidden
+        } else {
+            Visibility::Inherited
+        });
+    }
+}
 #[derive(Component)]
 struct Fan;
 
@@ -927,6 +982,15 @@ mod tests {
             .collect();
         let hung = on_walls(&world);
         assert!(!hung.is_empty());
+        let safety: Vec<_> = hung
+            .iter()
+            .filter(|(t, ..)| matches!(t.0, "fix_hose" | "fix_extinguisher"))
+            .collect();
+        for (i, a) in safety.iter().enumerate() {
+            for b in safety.iter().skip(i + 1) {
+                assert!(a.1.distance(b.1) >= 13.9);
+            }
+        }
         for (thing, at, looks) in hung {
             let [width, depth, height] = thing.2;
             let half = looks.abs() * (depth / 2.0) + Vec3::Y.cross(looks).abs() * (width / 2.0);
@@ -936,32 +1000,89 @@ mod tests {
     }
 
     #[test]
-    fn dust_is_illuminated_only_inside_an_unblocked_shaft() {
-        let lamp = Lamp {
-            at: Vec3::new(0.0, HANG, 0.0),
-            color: Vec3::ONE,
-            along_x: true,
-            dead: false,
+    fn fans_are_centred_and_clear_of_partitions() {
+        let world = WorldDescription {
+            slabs: vec![Slab {
+                level: Level::Floor,
+                owner: Owner::Room(room::BARRACKS),
+                x0: 20_000,
+                x1: 40_000,
+                y0: 30_000,
+                y1: 34_000,
+            }],
+            pieces: vec![Piece {
+                kind: PieceKind::Partition,
+                axis: Axis::Y,
+                line: (30_000 / MM_PER_CELL as i32) as u8,
+                from: 30_000,
+                to: 34_000,
+                bottom: 0,
+                top: 3000,
+                owners: [Owner::Room(room::BARRACKS); 2],
+            }],
+            ..default()
         };
-        let at = Vec3::new(0.0, 2.0, 0.0);
-        let edge = Vec3::new(0.6, 2.0, 0.0);
-        assert!(shaft_light(&lamp, at) > shaft_light(&lamp, edge));
-        assert_eq!(shaft_light(&lamp, Vec3::new(0.0, 2.0, 2.0)), 0.0);
-        assert_eq!(shaft_light(&lamp, Vec3::new(0.0, 0.1, 0.0)), 0.0);
-        let glow = |boxes| Glow {
-            lamps: vec![(lamp, boxes)],
-            dusk: DARK_DUSK,
-            bounce: 0.065,
-            blocked_bounce: 0.022,
-        };
-        let clear = DustLights::from_glow(glow(vec![]));
-        assert!(clear.at(at) > 0.0);
-        assert_eq!(clear.at(Vec3::new(20.0, 2.0, 0.0)), 0.0);
-        let blocked = DustLights::from_glow(glow(vec![(
-            Vec3::new(-1.0, 2.2, -1.0),
-            Vec3::new(1.0, 2.4, 1.0),
-        )]));
-        assert_eq!(blocked.at(at), 0.0);
+        let fans = ceiling_fans(&world, &mut Vec::new());
+        assert!(!fans.is_empty());
+        let z = world_point(0, 0, 32_000).z;
+        let walls: Vec<_> = static_boxes(&world)
+            .iter()
+            .filter(|b| b.kind == BoxKind::Partition)
+            .map(|b| (b.world_min(), b.world_max()))
+            .collect();
+        for (_, at, _) in fans {
+            assert!((at.z - z).abs() < 0.001);
+            let half = Vec3::new(0.85, 0.0, 0.85);
+            assert!(is_free(&walls, at - half, at + half + Vec3::Y * 0.35, 0.05));
+        }
+    }
+
+    #[test]
+    fn horror_lighting_preserves_three_rooms_and_drops_other_lamp_power_without_blackout() {
+        for id in room::EXIT..=room::RECREATION {
+            let owner = Owner::Room(id);
+            let world = WorldDescription {
+                slabs: vec![Slab {
+                    level: Level::Floor,
+                    owner,
+                    x0: 30_000,
+                    x1: 36_000,
+                    y0: 30_000,
+                    y1: 36_000,
+                }],
+                ..default()
+            };
+            let protected = matches!(id, room::LABORATORY | room::MEDICAL | room::RECREATION);
+            let lamps = lamps(&world);
+            assert!(!lamps.is_empty());
+            for lamp in &lamps {
+                assert!((lamp.color - tone(owner) * room_strength(owner)).length() < 0.001);
+                assert_eq!(lamp.strength == 1.0, protected);
+                assert!(lamp.strength >= 0.58);
+            }
+            let actual = Glow::new(&world);
+            let mut reference = Glow::new(&world);
+            for (lamp, _) in &mut reference.lamps {
+                lamp.color /= lamp.strength;
+            }
+            let at = lamps[0].at.with_y(0.0);
+            let sum = |glow: &Glow| glow.at(at, Vec3::Y)[..3].iter().sum::<f32>();
+            let ratio = sum(&actual) / sum(&reference);
+            if protected {
+                assert!((ratio - 1.0).abs() < 0.001, "room {id} ratio {ratio}");
+            } else {
+                assert!((0.58..0.90).contains(&ratio), "room {id} ratio {ratio}");
+            }
+            assert!(sum(&actual) >= DUSK.element_sum());
+        }
+        for owner in [
+            Owner::Corridor,
+            Owner::MainCorridor,
+            Owner::Vestibule,
+            Owner::Void,
+        ] {
+            assert_eq!(room_strength(owner), 0.38);
+        }
     }
 
     #[test]
@@ -986,6 +1107,6 @@ mod tests {
         let under = lamps[0].at.with_y(0.0);
         assert!(sum(under) > 1.5 * sum(under + Vec3::Z * 3.0));
         // Nothing of them arrives far away.
-        assert_eq!(sum(Vec3::splat(40.0).with_y(0.0)), glow.dusk.element_sum());
+        assert_eq!(sum(Vec3::splat(40.0).with_y(0.0)), DUSK.element_sum());
     }
 }

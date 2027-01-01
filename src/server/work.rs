@@ -41,6 +41,7 @@ impl Plugin for WorkPlugin {
                     .chain()
                     .in_set(TickSystems::Act),
             )
+            .add_systems(Update, spectator_tasks.after(super::lobby::update))
             .add_observer(left);
     }
 }
@@ -337,7 +338,16 @@ fn act(
     mut work: ResMut<Work>,
     mut bodies: Query<(Body, &mut Hands, &mut Stance), With<Character>>,
     suits: Query<(&Owner, &Suit, Has<ControlledBy>), With<Character>>,
+    mut freeze_clock: Local<Option<bool>>,
 ) {
+    // A local development session can inspect gestures/tasks without day deadlines.
+    // Normal matches retain exactly the same clock, including on a non-local server.
+    let frozen = *freeze_clock.get_or_insert_with(|| {
+        let args: Vec<_> = std::env::args_os().collect();
+        ["--dev", "--loopback", "--freeze-clock"]
+            .iter()
+            .all(|flag| args.iter().any(|arg| arg == *flag))
+    });
     let work = work.bypass_change_detection();
     let Some(shift) = &mut work.shift else {
         return;
@@ -347,7 +357,9 @@ fn act(
     people.sort_by_key(|person| person.id);
     shift.tick(&people, timeline.tick().0);
     // The tick before 21:00 is the last one that counts.
-    work.clock.advance();
+    if !frozen {
+        work.clock.advance();
+    }
     work.outs.extend(shift.take_out());
     work.downs.extend(shift.take_downs());
     if work.mask.is_none()
@@ -566,6 +578,112 @@ fn tell(
             link.send::<LobbyChannel>(list.clone());
             told.insert(person.id, list);
         }
+    }
+}
+
+/// Read-only diagnostic query: never affects the shift, never sends ordinary Worklist messages.
+fn spectator_tasks(
+    session: Res<super::lobby::Session>,
+    console: Res<super::lobby::Console>,
+    work: Res<Work>,
+    bodies: Query<(&Owner, &Position, Option<&Suit>), With<Character>>,
+    mut links: Query<
+        (
+            Entity,
+            &mut MessageReceiver<SpectatorRequest>,
+            &mut MessageSender<SpectatorReply>,
+        ),
+        (With<ClientOf>, With<Connected>),
+    >,
+) {
+    for (entity, mut rx, mut tx) in &mut links {
+        let Some(request) = rx.receive().last() else {
+            continue;
+        };
+        let Some(host) = session.spectator_host(console.dev, entity) else {
+            continue;
+        };
+        let eye = Vec3::from_array(request.eye);
+        let id = spectator_nearest(
+            host,
+            eye,
+            request.target,
+            bodies
+                .iter()
+                .map(|(owner, position, _)| (owner.0, doppely::character::eye(position.0))),
+        );
+        let target = id.and_then(|id| {
+            let (_, _, suit) = bodies.iter().find(|(owner, _, _)| owner.0 == id)?;
+            let shift = work.shift.as_ref()?;
+            Some(SpectatorTarget {
+                id,
+                suit: suit.map_or(String::new(), |s| s.serial.clone()),
+                tasks: shift.worklist(id).map_or_else(Vec::new, |list| list.tasks),
+            })
+        });
+        tx.send::<LobbyChannel>(SpectatorReply {
+            sequence: request.sequence,
+            target,
+        });
+    }
+}
+
+/// A fresh inspection selects the nearest other body within 3 m, not the host.
+/// A refresh keeps the same target even if the bot walks away.
+fn spectator_nearest(
+    host: u32,
+    eye: Vec3,
+    target: Option<u32>,
+    bodies: impl Iterator<Item = (u32, Vec3)>,
+) -> Option<u32> {
+    if !eye.is_finite() {
+        return None;
+    }
+    bodies
+        .filter(|(id, at)| *id != host && at.is_finite())
+        .filter_map(|(id, at)| {
+            let distance = at.distance_squared(eye);
+            if target.map_or(distance <= 9., |wanted| id == wanted) {
+                Some((id, distance))
+            } else {
+                None
+            }
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)))
+        .map(|(id, _)| id)
+}
+
+#[cfg(test)]
+mod spectator_tests {
+    use super::*;
+    #[test]
+    fn nearest_selects_other_and_refreshes_same_target() {
+        let bodies = [
+            (1, Vec3::ZERO),
+            (2, Vec3::X * 2.),
+            (3, Vec3::X),
+            (4, Vec3::X * 10.),
+        ];
+        assert_eq!(
+            spectator_nearest(1, Vec3::ZERO, None, bodies.into_iter()),
+            Some(3)
+        );
+        assert_eq!(
+            spectator_nearest(1, Vec3::ZERO, Some(2), bodies.into_iter()),
+            Some(2)
+        );
+        assert_eq!(
+            spectator_nearest(1, Vec3::ZERO, Some(1), bodies.into_iter()),
+            None
+        );
+        assert_eq!(
+            spectator_nearest(1, Vec3::Y * 20., None, bodies.into_iter()),
+            None
+        );
+        assert_eq!(
+            spectator_nearest(1, Vec3::splat(f32::NAN), None, bodies.into_iter()),
+            None
+        );
     }
 }
 

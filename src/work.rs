@@ -438,6 +438,8 @@ pub struct TaskLine {
 /// Everything only its owner knows. Sent whole whenever something changes, and to nobody else.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct Worklist {
+    /// Actual personal quota, zero on days without quota and for the doppelganger.
+    pub quota: u16,
     pub tasks: Vec<TaskLine>,
     /// IDs of the items of these tasks, in sight or not.
     pub items: Vec<u16>,

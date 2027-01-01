@@ -145,7 +145,15 @@ pub fn check_world(map: &MapDescription, world: &WorldDescription) {
     assert!(world.pieces.iter().all(Piece::solid));
 
     // Decor: never solid, thin, and a wall stands right behind it.
-    assert_eq!(world.decor.len(), map.mock_doors.len());
+    assert_eq!(
+        world.decor.len(),
+        map.mock_doors.len()
+            + map
+                .doors
+                .iter()
+                .filter(|d| d.kind == DoorKind::Decorative)
+                .count()
+    );
     for d in &world.decor {
         assert!(!d.solid());
         let f = d.footprint();
@@ -197,13 +205,26 @@ pub fn check_world(map: &MapDescription, world: &WorldDescription) {
         }
     }
 
-    // Spawns: eight per assembly zone, on the floor of their zone, apart from each other.
+    // Spawns: one per private door in barracks, eight in other assembly zones.
     let zones = assembly_zones(map).unwrap();
-    assert_eq!(world.spawns.len(), SPAWNS_PER_ZONE * zones.len());
+    assert_eq!(
+        world.spawns.len(),
+        zones
+            .iter()
+            .map(|(room, _)| spawn_count(map, *room))
+            .sum::<usize>()
+    );
     for (room, area) in zones {
         let probe = ZoneProbe::new(area, world);
         let points: Vec<_> = world.spawns.iter().filter(|s| s.room == room).collect();
-        assert_eq!(points.len(), SPAWNS_PER_ZONE);
+        assert_eq!(points.len(), spawn_count(map, room));
+        if spawn_count(map, room) == BARRACKS_SPAWNS {
+            let ideal = private_spawns(map, room).unwrap();
+            assert!(
+                ideal.iter().all(|p| points.contains(&p)),
+                "private door spawns displaced"
+            );
+        }
         for (i, s) in points.iter().enumerate() {
             assert_eq!(probe.reject(s.x as i64, s.y as i64), None, "{s:?}");
             assert!(points[..i].iter().all(|o| {

@@ -388,3 +388,93 @@ fn the_tick_moves_bodies_once_and_leaves_standing_ones_alone() {
     }
     assert_eq!(before, changes(&app));
 }
+
+/// Full shared tick instead of a visual collider: one running employee cannot move through
+/// another stationary one. The stopped employee stays still and can slide sideways.
+#[test]
+fn the_tick_blocks_other_employees_without_pushing_them() {
+    let mut app = physics_app(&[]);
+    app.add_systems(FixedUpdate, character::walk::<()>);
+    let at = Vec3::new(0.0, CENTER_HEIGHT, 0.0);
+    let waiting = at + Vec3::X * 1.5;
+    let towards = Intent::new(Vec2::Y, -std::f32::consts::FRAC_PI_2, 0.0, true);
+    let moving = |app: &mut App, at: Vec3, intent: Intent| {
+        let mut input = leafwing_input_manager::prelude::ActionState::default();
+        intent.write(&mut input);
+        app.world_mut()
+            .spawn((
+                character::Character,
+                character::body(),
+                input,
+                Position(at),
+                Rotation(intent.rotation()),
+                LinearVelocity::ZERO,
+            ))
+            .id()
+    };
+    let a = moving(&mut app, at, towards);
+    let b = moving(&mut app, waiting, Intent::default());
+    let position = |app: &App, who| app.world().get::<Position>(who).unwrap().0;
+    for _ in 0..40 {
+        app.world_mut().run_schedule(FixedUpdate);
+        app.world_mut().run_schedule(FixedPostUpdate);
+        assert!(position(&app, a).distance(position(&app, b)) >= 2.0 * RADIUS - 1e-4);
+        assert_eq!(position(&app, b), waiting);
+    }
+    let stopped = position(&app, a);
+    assert!((0.7..0.81).contains(&stopped.x), "{stopped}");
+    let mut input = leafwing_input_manager::prelude::ActionState::default();
+    // Forward is still +X: add a side component while pushing against the torso.
+    Intent::new(
+        Vec2::new(1.0, 1.0),
+        -std::f32::consts::FRAC_PI_2,
+        0.0,
+        false,
+    )
+    .write(&mut input);
+    app.world_mut().entity_mut(a).insert(input);
+    for _ in 0..15 {
+        app.world_mut().run_schedule(FixedUpdate);
+        app.world_mut().run_schedule(FixedPostUpdate);
+        assert!(position(&app, a).distance(position(&app, b)) >= 2.0 * RADIUS - 1e-4);
+    }
+    assert!(position(&app, a).z.abs() > 0.2);
+    assert_eq!(position(&app, b), waiting);
+}
+
+/// Prediction uses remote interpolated bodies, not stale confirmed copies (including one's
+/// own confirmed pose, which would otherwise block the local player immediately).
+#[test]
+fn prediction_uses_only_visible_bodies() {
+    use lightyear::prelude::{Interpolated, Predicted};
+    let mut app = physics_app(&[]);
+    app.add_systems(FixedUpdate, character::walk::<With<Predicted>>);
+    let at = Vec3::new(0.0, CENTER_HEIGHT, 0.0);
+    let mut input = leafwing_input_manager::prelude::ActionState::default();
+    let intent = Intent::new(Vec2::Y, -std::f32::consts::FRAC_PI_2, 0.0, true);
+    intent.write(&mut input);
+    let own = app
+        .world_mut()
+        .spawn((
+            character::Character,
+            Predicted,
+            character::body(),
+            input,
+            Position(at),
+            Rotation(intent.rotation()),
+            LinearVelocity::ZERO,
+        ))
+        .id();
+    let peer = at + Vec3::X * 1.5;
+    app.world_mut()
+        .spawn((character::Character, Interpolated, Position(peer)));
+    app.world_mut()
+        .spawn((character::Character, Position(at + Vec3::X * 0.1)));
+    for _ in 0..40 {
+        app.world_mut().run_schedule(FixedUpdate);
+        app.world_mut().run_schedule(FixedPostUpdate);
+    }
+    let stopped = app.world().get::<Position>(own).unwrap().0;
+    assert!((0.7..0.81).contains(&stopped.x), "{stopped}");
+    assert!(stopped.distance(peer) >= 2.0 * RADIUS - 1e-4);
+}

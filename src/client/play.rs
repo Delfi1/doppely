@@ -16,6 +16,7 @@ use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
 use doppely::character::{self, Character, EYE_HEIGHT, HEIGHT, Intent, RADIUS};
 use doppely::day::Stance;
 use doppely::fall::{FALL, Fall};
+use doppely::gesture::Gesture;
 use doppely::map::MAP_HALF_M;
 use doppely::work::Acts;
 
@@ -39,12 +40,15 @@ pub enum View {
     Scene,
     Body,
     Ghost,
+    /// A separate local camera for the host of a development server.
+    Spectator,
 }
 
 #[derive(Resource, Default)]
 pub struct Play {
     pub view: View,
     pub captured: bool,
+    pub debug_mid: bool,
     /// The observer's camera.
     eye: Vec3,
     yaw: f32,
@@ -77,6 +81,7 @@ impl Plugin for PlayPlugin {
                     .after(super::scene::inspect)
                     .before(super::scene::place_camera),
             )
+            .add_systems(Update, spectator_tasks.after(steer))
             .add_systems(
                 PostUpdate,
                 (look_through, dress.run_if(employee::settled), pose_avatars)
@@ -95,8 +100,22 @@ fn choose_view(
     mut play: ResMut<Play>,
     mut wish: ResMut<Wish>,
     mut camera: Query<(&mut Projection, &Transform), With<WorldCamera>>,
+    keys: Option<Res<ButtonInput<KeyCode>>>,
+    lobby: Query<(&LobbyInfo, &ServerState)>,
 ) {
+    let authorized = !shown.inspect
+        && shown.key.is_some()
+        && member.role.is_some()
+        && lobby.single().is_ok_and(|(info, state)| {
+            info.dev_spectator
+                && member.id.is_some()
+                && member.id == info.host
+                && matches!(state, ServerState::InGame { .. })
+        });
+    let toggle = keys.as_ref().is_some_and(|k| k.just_pressed(KeyCode::F8));
+    let spectating = authorized && ((play.view == View::Spectator) != toggle);
     let view = match member.role {
+        _ if spectating => View::Spectator,
         _ if shown.key.is_none() || shown.inspect => View::Scene,
         // Between two days there is no body for a moment: the picture stays.
         Some(Role::Employee | Role::Doppelganger)
@@ -116,6 +135,21 @@ fn choose_view(
     }
     if view == play.view {
         return;
+    }
+    if play.view == View::Spectator {
+        play.debug_mid = false;
+    }
+    if view == View::Spectator {
+        if let Ok((_, at)) = camera.single() {
+            play.eye = at.translation;
+            (play.yaw, play.pitch) = character::look_angles(at.rotation);
+        }
+        wish.0.walk = Vec2::ZERO;
+        wish.0.run = false;
+        wish.0.acts = Acts::default();
+        play.captured = true;
+        play.debug_mid = false;
+        info!("DEV spectator entered");
     }
     // The match has just begun: control at once, without a click. Not after the inspection.
     if play.view == View::Scene && play.eye == Vec3::ZERO {
@@ -158,6 +192,7 @@ fn choose_view(
 
 fn capture(
     own: Query<&Stance, Own>,
+    graphics_menu: Option<Res<super::graphics::GraphicsMenu>>,
     keys: Res<ButtonInput<KeyCode>>,
     buttons: Res<ButtonInput<MouseButton>>,
     ui: Query<&ReactInteraction>,
@@ -179,12 +214,13 @@ fn capture(
     let over = state.iter().any(|state| *state == ServerState::Ended);
     // The next day begins like the first one: control at once.
     let morning = std::mem::replace(&mut *paused, over) && !over;
-    let mid = play.view == View::Body && own.iter().any(|s| s.screen);
+    let mid = (play.view == View::Body && own.iter().any(|s| s.screen))
+        || (play.view == View::Spectator && play.debug_mid);
     let captured = playing
         && window.focused
         && (mid || !keys.just_pressed(KeyCode::Escape))
         && (play.captured || morning || (buttons.just_pressed(MouseButton::Left) && !over_ui));
-    let captured = captured && !played && !over;
+    let captured = captured && !played && !over && !graphics_menu.is_some_and(|m| m.0);
     if play.captured != captured {
         play.captured = captured;
     }
@@ -247,6 +283,12 @@ fn steer(
     mut play: ResMut<Play>,
     mut wish: ResMut<Wish>,
 ) {
+    if play.view == View::Spectator {
+        wish.0.walk = Vec2::ZERO;
+        wish.0.run = false;
+        wish.0.acts = Acts::default();
+        *tab = None;
+    }
     if !play.captured {
         *tab = None;
         if play.view == View::Body {
@@ -281,6 +323,21 @@ fn steer(
             }
             wish.0 = Intent::new(walk, yaw, pitch, run).with_acts(action);
         }
+        View::Spectator => {
+            let toggle = keys.just_pressed(KeyCode::Tab)
+                || (play.debug_mid && keys.just_pressed(KeyCode::Escape));
+            if toggle {
+                play.debug_mid = !play.debug_mid;
+            }
+            if play.debug_mid || toggle {
+                return;
+            }
+            let (yaw, pitch) = turned(play.yaw, play.pitch, mouse.delta);
+            (play.yaw, play.pitch) = (yaw, pitch);
+            let vertical = f32::from(keys.pressed(KeyCode::Space))
+                - f32::from(keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]));
+            play.eye = fly(play.eye, yaw, pitch, walk, vertical, run, time.delta_secs());
+        }
         View::Ghost => {
             let (yaw, pitch) = turned(play.yaw, play.pitch, mouse.delta);
             (play.yaw, play.pitch) = (yaw, pitch);
@@ -290,6 +347,123 @@ fn steer(
             let edge = MAP_HALF_M + 8.0;
             play.eye = eye.clamp(Vec3::new(-edge, 0.3, -edge), Vec3::new(edge, 40.0, edge));
         }
+    }
+}
+
+fn fly(at: Vec3, yaw: f32, pitch: f32, walk: Vec2, vertical: f32, fast: bool, dt: f32) -> Vec3 {
+    let way =
+        character::look_rotation(yaw, pitch) * Vec3::new(walk.x, 0., -walk.y) + Vec3::Y * vertical;
+    let speed = if fast { GHOST_FAST } else { GHOST_SPEED };
+    let edge = MAP_HALF_M + 8.;
+    (at + way.clamp_length_max(1.) * speed * dt)
+        .clamp(Vec3::new(-edge, 0.3, -edge), Vec3::new(edge, 40., edge))
+}
+
+/// The diagnostic UI is deliberately separate from the player's actual WorkState.
+#[react_event(name = "spectator.state")]
+#[derive(Clone, Default, PartialEq)]
+pub struct SpectatorState {
+    pub active: bool,
+    pub open: bool,
+    pub pending: bool,
+    pub target: String,
+    pub tasks: Vec<super::work::TaskView>,
+}
+
+#[derive(Default)]
+struct Inspection {
+    was_open: bool,
+    sequence: u32,
+    selected: Option<u32>,
+    current: Option<SpectatorTarget>,
+    pending: bool,
+    wait: f32,
+    sent: SpectatorState,
+}
+
+fn spectator_tasks(
+    play: Res<Play>,
+    time: Res<Time>,
+    // Lightyear installs the receiving component lazily on the first reply.
+    // Requiring it on the sending query would prevent the first request.
+    mut senders: Query<&mut MessageSender<SpectatorRequest>, ActiveClient>,
+    mut receivers: Query<&mut MessageReceiver<SpectatorReply>, ActiveClient>,
+    mut inspect: Local<Inspection>,
+    events: ReactEvents,
+) {
+    let active = play.view == View::Spectator;
+    let open = active && play.debug_mid;
+    if open != inspect.was_open {
+        inspect.was_open = open;
+        inspect.sequence = inspect.sequence.wrapping_add(1);
+        inspect.selected = None;
+        inspect.current = None;
+        inspect.pending = open;
+        inspect.wait = 0.;
+    }
+    for mut rx in &mut receivers {
+        for reply in rx.receive() {
+            if open && reply.sequence == inspect.sequence {
+                inspect.pending = false;
+                if inspect.current != reply.target && doppely::perf::enabled() {
+                    println!(
+                        "DEV spectator target={:?} tasks={}",
+                        reply.target.as_ref().map(|t| t.id),
+                        reply.target.as_ref().map_or(0, |t| t.tasks.len())
+                    );
+                }
+                inspect.current = reply.target;
+                if let Some(target) = &inspect.current {
+                    inspect.selected = Some(target.id);
+                }
+            }
+        }
+    }
+    if open {
+        inspect.wait -= time.delta_secs();
+        if inspect.wait <= 0. {
+            inspect.wait = 0.25;
+            for mut tx in &mut senders {
+                tx.send::<LobbyChannel>(SpectatorRequest {
+                    sequence: inspect.sequence,
+                    eye: play.eye.to_array(),
+                    target: inspect.selected,
+                });
+            }
+        }
+    }
+    let mut now = SpectatorState {
+        active,
+        open,
+        pending: open && inspect.pending,
+        ..default()
+    };
+    if open && let Some(target) = &inspect.current {
+        now.target = if target.suit.is_empty() {
+            format!("Player {}", target.id)
+        } else {
+            format!("Player {} / {}", target.id, target.suit)
+        };
+        now.tasks = target
+            .tasks
+            .iter()
+            .map(|t| super::work::TaskView {
+                title: t.kind.title().into(),
+                points: t.kind.points().into(),
+                state: match t.state {
+                    doppely::work::WorkState::Assigned => "assigned",
+                    doppely::work::WorkState::InProgress => "progress",
+                    doppely::work::WorkState::Done => "done",
+                    doppely::work::WorkState::Confirmed => "confirmed",
+                }
+                .into(),
+                step: t.step.text(),
+            })
+            .collect();
+    }
+    if now != inspect.sent {
+        events.send(&now);
+        inspect.sent = now;
     }
 }
 
@@ -323,7 +497,7 @@ pub fn look_through(
     }
     let (eye, yaw, pitch) = match play.view {
         View::Scene => return,
-        View::Ghost => (play.eye, play.yaw, play.pitch),
+        View::Ghost | View::Spectator => (play.eye, play.yaw, play.pitch),
         View::Body => match body.single() {
             // The look is the player's newest one, not the last tick's.
             Ok(position) => (character::eye(position.0), wish.0.yaw, wish.0.pitch),
@@ -343,6 +517,8 @@ pub fn look_through(
 #[derive(Component)]
 pub struct Avatar {
     pub of: Entity,
+    /// Local, full-body gesture preview in camera space, not a world-space body.
+    pub gesture_preview: bool,
     /// Of a capsule; `employee` turns the head of the model.
     head: Option<Entity>,
     /// Hit by the serum: how it falls and for how many seconds already.
@@ -356,37 +532,88 @@ const THICK: f32 = 0.16;
 type Seen<'w, 's> = Query<
     'w,
     's,
-    (Entity, Option<&'static Stance>, Has<Predicted>),
+    (
+        Entity,
+        Option<&'static Stance>,
+        Has<Predicted>,
+        Option<&'static Gesture>,
+    ),
     (With<Character>, With<Position>, With<Rotation>),
 >;
 
 /// Capsule and bar meshes, their two colours; made once.
 type Looks = (Handle<Mesh>, Handle<Mesh>, [Handle<StandardMaterial>; 2]);
 
+/// The preview needs a local live body, an actual replicated gesture, and unobstructed HUD.
+pub(crate) fn gesture_preview_allowed(
+    enabled: bool,
+    play: &Play,
+    wheel_open: bool,
+    filming: bool,
+    stance: Option<&Stance>,
+    gesture: Option<&Gesture>,
+) -> bool {
+    enabled
+        && play.view == View::Body
+        && (play.captured || filming)
+        && !wheel_open
+        && gesture.is_some()
+        && stance.is_some_and(|s| !s.down && !s.screen && !s.still)
+}
+
 /// One avatar per other body; it goes away together with the body.
 pub fn dress(
     bodies: Seen,
     avatars: Query<(Entity, &Avatar)>,
     employee: Option<Res<Employee>>,
+    graphics: Option<Res<super::graphics::GraphicsSettings>>,
+    play: Option<Res<Play>>,
+    wheel: Option<Res<Wheel>>,
+    film: Option<Res<film::Film>>,
     mut looks: Local<Option<Looks>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut commands: Commands,
 ) {
+    let local_gesture = |stance: Option<&Stance>, own: bool, gesture: Option<&Gesture>| {
+        own && play.as_ref().is_some_and(|p| {
+            gesture_preview_allowed(
+                graphics.as_ref().is_none_or(|s| s.gesture_preview),
+                p,
+                wheel.as_ref().is_some_and(|w| w.open),
+                film.is_some(),
+                stance,
+                gesture,
+            )
+        }) && employee.as_ref().is_some_and(|e| e.drawn())
+    };
     for (entity, avatar) in &avatars {
-        if !bodies.contains(avatar.of) {
+        let keep = bodies
+            .get(avatar.of)
+            .is_ok_and(|(_, stance, own, gesture)| {
+                let first = local_gesture(stance, own, gesture);
+                let down = stance.is_some_and(|s| s.down);
+                (!own || down || first) && first == avatar.gesture_preview
+            });
+        if !keep {
             commands.entity(entity).despawn();
         }
     }
-    for (body, stance, own) in &bodies {
+    for (body, stance, own, gesture) in &bodies {
         let down = stance.is_some_and(|stance| stance.down);
-        if own && !down || avatars.iter().any(|(_, avatar)| avatar.of == body) {
+        let first = local_gesture(stance, own, gesture);
+        if (own && !down && !first)
+            || avatars
+                .iter()
+                .any(|(_, avatar)| avatar.of == body && avatar.gesture_preview == first)
+        {
             continue;
         }
         let avatar = commands
             .spawn((
                 Avatar {
                     of: body,
+                    gesture_preview: first,
                     head: None,
                     fall: None,
                 },
@@ -394,7 +621,8 @@ pub fn dress(
             ))
             .insert(Transform::default())
             .id();
-        if (employee.as_ref()).is_some_and(|employee| employee.dress(avatar, &mut commands)) {
+        if (employee.as_ref()).is_some_and(|employee| employee.dress(avatar, first, &mut commands))
+        {
             continue;
         }
         let (capsule, bar, [skin, dark]) = looks.get_or_insert_with(|| {
@@ -420,6 +648,7 @@ pub fn dress(
             .id();
         let head_of = Avatar {
             of: body,
+            gesture_preview: false,
             head: Some(head),
             fall: None,
         };
@@ -440,14 +669,22 @@ pub fn pose_avatars(
     mut avatars: Query<(Entity, &mut Avatar)>,
     mut transforms: Query<&mut Transform>,
     source: Option<Res<super::scene::SceneSource>>,
+    window: Query<&Window, With<PrimaryWindow>>,
     time: Res<Time>,
 ) {
+    let aspect = window
+        .single()
+        .map_or(16.0 / 9.0, |w| w.width() / w.height().max(1.0));
     for (entity, mut avatar) in &mut avatars {
         let Ok((position, rotation, stance)) = bodies.get(avatar.of) else {
             continue;
         };
         let (yaw, pitch) = character::look_angles(rotation.0);
         if let Ok(mut body) = transforms.get_mut(entity) {
+            if avatar.gesture_preview {
+                *body = super::mid::gesture_preview_transform(aspect);
+                continue;
+            }
             // Standing on the floor, without the gap the movement needs.
             body.translation = position.0.with_y(HEIGHT / 2.0);
             body.rotation = Quat::from_rotation_y(yaw);
@@ -488,6 +725,65 @@ pub fn pose_avatars(
 mod tests {
     use super::*;
     use doppely::character::Character;
+
+    #[test]
+    fn spectator_flight_has_vertical_motion_and_no_body_collisions() {
+        let start = Vec3::new(0., 1.6, 0.);
+        let at = fly(start, 0., 0., Vec2::Y, 1., false, 1.);
+        assert!(at.y > start.y && at.z < -3.);
+        let down = fly(at, 0., 0., Vec2::ZERO, -1., true, 10.);
+        assert_eq!(down.y, 0.3);
+    }
+
+    #[test]
+    fn spectator_requires_dev_host_and_returns_to_body() {
+        let mut app = App::new();
+        app.init_resource::<Membership>()
+            .init_resource::<ShownScene>()
+            .init_resource::<Play>()
+            .init_resource::<Wish>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .add_systems(Update, choose_view);
+        app.world_mut().resource_mut::<Membership>().id = Some(2);
+        app.world_mut().resource_mut::<Membership>().role = Some(Role::Employee);
+        app.world_mut().resource_mut::<ShownScene>().key = Some((1, [1; 32]));
+        app.world_mut().resource_mut::<Play>().view = View::Body;
+        app.world_mut().spawn((Character, Predicted));
+        let lobby = app
+            .world_mut()
+            .spawn((
+                LobbyInfo {
+                    host: Some(1),
+                    dev_spectator: true,
+                    ..default()
+                },
+                ServerState::InGame { day: 1 },
+            ))
+            .id();
+        let press = |app: &mut App| {
+            let mut k = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            k.release_all();
+            k.clear();
+            k.press(KeyCode::F8);
+            app.update();
+            app.world_mut()
+                .resource_mut::<ButtonInput<KeyCode>>()
+                .clear();
+        };
+        press(&mut app);
+        assert!(app.world().resource::<Play>().view == View::Body);
+        app.world_mut().get_mut::<LobbyInfo>(lobby).unwrap().host = Some(2);
+        press(&mut app);
+        assert!(app.world().resource::<Play>().view == View::Spectator);
+        press(&mut app);
+        assert!(app.world().resource::<Play>().view == View::Body);
+        app.world_mut()
+            .get_mut::<LobbyInfo>(lobby)
+            .unwrap()
+            .dev_spectator = false;
+        press(&mut app);
+        assert!(app.world().resource::<Play>().view == View::Body);
+    }
 
     #[test]
     fn mouse_turns_right_and_up_within_limits() {

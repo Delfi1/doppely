@@ -202,7 +202,6 @@ const NOTICE: f32 = 4.0;
 fn tell_ui(
     tasks: Res<Tasks>,
     own: Query<(&Hands, &Stance, Option<&Suit>), Own>,
-    days: Query<&Day>,
     noted: Res<Noted>,
     time: Res<Time>,
     events: ReactEvents,
@@ -217,9 +216,17 @@ fn tell_ui(
     }
     notice.1 -= time.delta_secs();
     let now = WorkState {
-        hint: tasks.hint.clone(),
-        progress: tasks.progress.map_or(-1, i32::from),
-        mark: tasks.mark.map_or(-1, i32::from),
+        hint: if noted.progress.is_some() || tasks.hint.is_empty() {
+            noted.hint.clone()
+        } else {
+            tasks.hint.clone()
+        },
+        progress: noted.progress.or(tasks.progress).map_or(-1, i32::from),
+        mark: if noted.progress.is_some() {
+            -1
+        } else {
+            tasks.mark.map_or(-1, i32::from)
+        },
         torn: own.iter().any(|(_, stance, _)| stance.torn),
         chain: (tasks.chain).map_or(String::new(), |chain| chain.step.text()),
         flasks: tasks.chain.map_or(0, |chain| chain.done.into()),
@@ -243,9 +250,9 @@ fn tell_ui(
         number: (own.iter())
             .find_map(|(.., suit)| suit.map(|suit| suit.serial.clone()))
             .unwrap_or_default(),
-        noted: noted.0.clone(),
+        noted: noted.saved.clone(),
         points: tasks.points().into(),
-        quota: (days.iter().next()).map_or(0, |day| day::quota(day.number).into()),
+        quota: tasks.quota.into(),
         tasks: (tasks.tasks.iter())
             .map(|task| TaskView {
                 title: task.kind.title().into(),
@@ -324,7 +331,7 @@ fn ending(ending: doppely::serum::Ending) -> EndView {
             colour: mask.colour,
         };
         let by = if mask.ai { ", nobody played it" } else { "" };
-        format!("{} with the {} bands{by}", suit.serial, suit.colour().0)
+        format!("{}{by}", suit.serial)
     });
     EndView {
         title: ending.outcome.title().into(),
@@ -566,6 +573,40 @@ impl Workshop<'_, '_> {
             return;
         }
         match kind {
+            StationKind::Capsule => {
+                // The capsule back meets the armored observation glass. A sealed transfer hatch
+                // on either face explains how the specimen enters the observation cell.
+                let steel = rgb(0.20, 0.25, 0.26);
+                let dark = rgb(0.09, 0.13, 0.14);
+                self.build(
+                    root,
+                    [
+                        part(Form::Cube, dark, [0.0, 1.15, 0.14], [0.94, 1.88, 0.10]),
+                        part(Form::Cube, steel, [-0.51, 1.15, 0.14], [0.10, 2.08, 0.22]),
+                        part(Form::Cube, steel, [0.51, 1.15, 0.14], [0.10, 2.08, 0.22]),
+                        part(Form::Cube, steel, [0.0, 2.16, 0.14], [1.12, 0.12, 0.22]),
+                        part(Form::Cube, steel, [0.0, 0.15, 0.14], [1.12, 0.10, 0.22]),
+                        part(
+                            Form::Cube,
+                            steel,
+                            [0.0, 0.12, -depth - 0.09],
+                            [0.16, 0.14, 0.20],
+                        ),
+                        part(
+                            Form::Cube,
+                            dark,
+                            [0.0, 0.012, -depth - 0.40],
+                            [0.38, 0.014, 0.38],
+                        ),
+                    ],
+                );
+                self.model(
+                    root,
+                    Some("flo_drain"),
+                    Vec3::new(0.0, 0.02, -depth - 0.40),
+                    |_| Some(Wear::AsMade),
+                );
+            }
             StationKind::SortingTable => {
                 for (sign, x) in Sign::ALL.into_iter().zip([0.6, 0.0, -0.6]) {
                     let at = middle + Vec3::new(x, height, 0.0);
@@ -1309,8 +1350,18 @@ fn screen_parts(arm: bool) -> Vec<Part> {
         ));
     }
     let edge = rgb(0.28, 1.0, 0.5);
-    parts.push(part(Form::Cube, DARK, [0.0, -0.19, 0.005], [0.106, 0.043, 0.065]));
-    parts.push(glowing(Form::Cube, edge, [0., -0.165, 0.005], [0.076, 0.006, 0.028]));
+    parts.push(part(
+        Form::Cube,
+        DARK,
+        [0.0, -0.19, 0.005],
+        [0.106, 0.043, 0.065],
+    ));
+    parts.push(glowing(
+        Form::Cube,
+        edge,
+        [0., -0.165, 0.005],
+        [0.076, 0.006, 0.028],
+    ));
     for side in [-1.0, 1.0] {
         parts.push(glowing(
             Form::Cube,
@@ -1400,7 +1451,10 @@ pub fn hold(
     let inside = |place: &Transform| {
         eye.is_some_and(|eye| (eye.translation - place.translation).xz().length() < 0.5)
     };
-    for (_, _, place, mut visible) in &mut avatars {
+    for (_, avatar, place, mut visible) in &mut avatars {
+        if avatar.gesture_preview {
+            continue;
+        }
         visible.set_if_neq(if inside(place) {
             Visibility::Hidden
         } else {
@@ -1412,7 +1466,9 @@ pub fn hold(
             eye.map(|eye| *eye * grip(held.what, true))
         } else {
             (avatars.iter())
-                .find(|(_, avatar, place, _)| avatar.of == held.of && !inside(place))
+                .find(|(_, avatar, place, _)| {
+                    !avatar.gesture_preview && avatar.of == held.of && !inside(place)
+                })
                 .map(|(entity, _, place, _)| {
                     // Capsules have no hands to hold it.
                     let figure = figures.iter().find(|figure| figure.avatar == entity);

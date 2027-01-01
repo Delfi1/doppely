@@ -1,7 +1,8 @@
-import { Mid } from "./Mid";
+import { Graphics } from "./Graphics";
+import { Mid, DebugMid } from "./Mid";
 import { useEffect, useState } from "react";
 import { BevyStyle } from "bevy-react/jsx";
-import { emit, on, type DayState, type LobbyView, type WheelState, type WorkState } from "./bevy";
+import { emit, on, type DayState, type LobbyView, type WheelState, type WorkState, type SpectatorState } from "./bevy";
 
 const notices: Record<string, string> = {
   Full: "Lobby full. Try another server.",
@@ -179,7 +180,7 @@ function Work({ work, day, doppelganger }: { work: WorkState; day: DayState; dop
 function Wheel({ wheel }: { wheel: WheelState }) {
   if (!wheel.open) {
     return wheel.shown ? (
-      <node style={shownStyle}><node style={hintStyle}><text style={noticeStyle}>{wheel.shown}</text></node></node>
+      <node style={wheel.preview_enabled ? shownStyle : {...shownStyle, top: "8%"}}><node style={hintStyle}><text style={noticeStyle}>{wheel.shown}</text></node></node>
     ) : null;
   }
   const signs = wheel.signs;
@@ -221,9 +222,9 @@ function Sound() {
   );
 }
 
-type LobbyProps = { state: LobbyView; view: string; mouse: string; work: WorkState | null; day: DayState | null; wheel: WheelState | null };
+type LobbyProps = { state: LobbyView; view: string; mouse: string; work: WorkState | null; day: DayState | null; wheel: WheelState | null; spectator: SpectatorState | null; onGraphics: () => void };
 
-function Lobby({ state, view, mouse, work, day, wheel }: LobbyProps) {
+function Lobby({ state, view, mouse, work, day, wheel, spectator, onGraphics }: LobbyProps) {
   const host = state.me === state.host;
   const [balance, setBalance] = useState<number|null>(null);
   useEffect(()=>{
@@ -247,21 +248,23 @@ function Lobby({ state, view, mouse, work, day, wheel }: LobbyProps) {
   if (mouse === "captured") {
     return (
       <node style={coverStyle}>
-        {work?.screen && day && !wheel?.open && (state.role==="Employee" || state.role==="Doppelganger") ?
+        {spectator?.active && spectator.open ? <DebugMid inspection={spectator}/> : null}
+        {!spectator?.active && work?.screen && day && !wheel?.open && (state.role==="Employee" || state.role==="Doppelganger") ?
           <Mid work={work} day={day} balance={balance} power={powers[day.day]??""} doppelganger={state.role==="Doppelganger"}/> : null}
-        {work && !work.screen && day && state.role !== "Observer" ? <Work work={work} day={day} doppelganger={state.role === "Doppelganger"} /> : null}
-        {day ? <Countdown day={day} observer={state.role !== "Employee"} /> : null}
+        {!spectator?.active && work && !work.screen && day && state.role !== "Observer" ? <Work work={work} day={day} doppelganger={state.role === "Doppelganger"} /> : null}
+        {day ? <Countdown day={day} observer={state.role !== "Employee" || !!spectator?.active} /> : null}
         {day ? <Alarm day={day} work={state.role === "Employee" ? work : null} /> : null}
-        {day && state.role === "Observer" && day.left < 0 ? (
+        {day && !spectator?.active && state.role === "Observer" && day.left < 0 ? (
           <node style={topStyle}>
             <node style={hintStyle}><text>{`Out of the game  /  Day ${day.day}  /  ${day.time}`}</text></node>
           </node>
         ) : null}
         <node style={keysStyle}>
-          <text style={stepStyle}>{state.role === "Observer" ? "Observing / WASD, Shift, mouse / Esc: menu" :
+          <text style={stepStyle}>{spectator?.active ? "DEV SPECTATOR / WASD + mouse / Space: up / Ctrl: down / Shift: fast / Tab: nearby tasks / F8: return" : state.role === "Observer" ? "Observing / WASD, Shift, mouse / Esc: menu" :
             "WASD, Shift: run / E: use / G: put down / 1-3: slot / Tab: tasks / Q: gestures / F: note a number / Esc: menu"}</text>
+          {!spectator?.active && state.dev_spectator && host ? <text style={stepStyle}>DEV: F8 spectator</text> : null}
         </node>
-        {wheel && state.role !== "Observer" ? <Wheel wheel={wheel} /> : null}
+        {!spectator?.active && wheel && state.role !== "Observer" ? <Wheel wheel={wheel} /> : null}
       </node>
     );
   }
@@ -308,7 +311,9 @@ function Lobby({ state, view, mouse, work, day, wheel }: LobbyProps) {
             {state.notice ? <text>{notices[state.notice] ?? state.notice}</text> : null}
           </node>
         )}
+        {state.day && state.dev_spectator && host ? <text>DEV: F8 toggle spectator</text> : null}
         <Sound />
+        <button style={buttonStyle} onClick={onGraphics}><text>Graphics settings</text></button>
         {mouse === "free" ? <text>Click outside this panel to continue</text> : null}
         <button style={buttonStyle} onClick={() => command("leave")}><text>Leave</text></button>
       </node>
@@ -317,6 +322,7 @@ function Lobby({ state, view, mouse, work, day, wheel }: LobbyProps) {
 }
 
 export function App() {
+  const [graphicsOpen, setGraphicsOpen] = useState(false);
   const [address, setAddress] = useState("127.0.0.1");
   const [status, setStatus] = useState("Enter the server IP address");
   const [isConnecting, setIsConnecting] = useState(false);
@@ -334,6 +340,7 @@ export function App() {
 
   // Stage 7: the menu of gestures.
   const [wheel, setWheel] = useState<WheelState | null>(null);
+  const [spectator, setSpectator] = useState<SpectatorState | null>(null);
 
   useEffect(() => {
     const offStatus = on("network.status", (event) => {
@@ -350,10 +357,12 @@ export function App() {
     const offWork = on("work.state", setWork);
     const offDay = on("day.state", (event) => setDay(event.time ? event : null));
     const offWheel = on("wheel.state", setWheel);
-    return () => { offLobby(); offStatus(); offView(); offPlay(); offWork(); offDay(); offWheel(); };
+    const offSpectator = on("spectator.state", setSpectator);
+    return () => { offLobby(); offStatus(); offView(); offPlay(); offWork(); offDay(); offWheel(); offSpectator(); };
   }, []);
 
-  if (lobby) return <Lobby state={lobby} view={view} mouse={mouse} work={work} day={day} wheel={wheel} />;
+  if (graphicsOpen) return <Graphics back={()=>setGraphicsOpen(false)} />;
+  if (lobby) return <Lobby state={lobby} view={view} mouse={mouse} work={work} day={day} wheel={wheel} spectator={spectator} onGraphics={()=>setGraphicsOpen(true)} />;
 
   return (
     <node style={appStyle}>
@@ -381,6 +390,7 @@ export function App() {
         <text>{isConnecting ? "Connecting..." : "Connect"}</text>
       </button>
       <text>{status}</text>
+      <button style={buttonStyle} onClick={()=>setGraphicsOpen(true)}><text>Graphics settings</text></button>
     </node>
   );
 }
@@ -547,9 +557,9 @@ const selectedSlotStyle: BevyStyle = {
 
 const shownStyle: BevyStyle = {
   positionType: "absolute",
-  left: 0,
-  top: "68%",
-  width: "100%",
+  left: "2%",
+  top: "44%",
+  width: "22%",
   justifyContent: "center",
 };
 

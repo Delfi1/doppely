@@ -38,6 +38,7 @@ pub struct WheelState {
     pub y: i32,
     pub pick: i32,
     pub shown: String,
+    pub preview_enabled: bool,
 }
 
 /// What lies under the pointer: both rings start at the top and go clockwise.
@@ -63,6 +64,7 @@ pub fn turn(
     mouse: Res<AccumulatedMouseMotion>,
     time: Res<Time>,
     play: Res<Play>,
+    graphics: Option<Res<super::graphics::GraphicsSettings>>,
     film: Option<Res<film::Film>>,
     body: Query<(&Hands, &Stance), Own>,
     mut wheel: ResMut<Wheel>,
@@ -96,6 +98,7 @@ pub fn turn(
     let pick = picked(wheel.pointer).filter(|_| wheel.open);
     let state = WheelState {
         open: wheel.open,
+        preview_enabled: graphics.as_ref().is_none_or(|s| s.gesture_preview),
         labels: (GestureKind::ALL.iter())
             .map(|kind| kind.name().into())
             .collect(),

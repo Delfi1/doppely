@@ -58,6 +58,16 @@ impl Session {
         }
     }
 
+    /// Authorization is based on the actual connection, not a claimed player number.
+    pub(super) fn spectator_host(&self, dev: bool, entity: Entity) -> Option<u32> {
+        if !dev || !self.playing || self.over || self.dawn.is_some() {
+            return None;
+        }
+        self.members
+            .iter()
+            .find_map(|&(e, id)| (e == entity && Some(id) == self.host).then_some(id))
+    }
+
     fn join(&mut self, entity: Entity) -> Result<u32, Refusal> {
         if self.playing {
             return Err(Refusal::InProgress);
@@ -396,8 +406,9 @@ pub(super) fn update(
         **state = ServerState::Ended;
         session.end(work.last());
     }
-    if session.is_changed() || info.map != status {
+    if session.is_changed() || info.map != status || info.dev_spectator != console.dev {
         info.set_if_neq(LobbyInfo {
+            dev_spectator: console.dev,
             players: session.members.iter().map(|m| m.1).collect(),
             host: session.host,
             mode: session.mode,
@@ -421,6 +432,7 @@ mod tests {
     #[test]
     fn roster_contains_only_public_fields() {
         let info = LobbyInfo {
+            dev_spectator: false,
             players: vec![7, 11, 13, 14],
             host: Some(7),
             mode: Mode::Human,
@@ -430,9 +442,23 @@ mod tests {
         assert_eq!(
             serde_json::to_value(info).unwrap(),
             serde_json::json!({
-                 "players":[7,11,13,14],"host":7,"mode":"Human","week":true,"map":"Ready"
+                 "players":[7,11,13,14],"host":7,"mode":"Human","week":true,"map":"Ready","dev_spectator":false
             })
         );
+    }
+
+    #[test]
+    fn spectator_is_only_the_active_dev_host() {
+        let mut s = lobby(4);
+        let host = s.members[0].0;
+        let other = s.members[1].0;
+        assert_eq!(s.spectator_host(true, host), None);
+        s.playing = true;
+        assert_eq!(s.spectator_host(true, host), Some(1));
+        assert_eq!(s.spectator_host(false, host), None);
+        assert_eq!(s.spectator_host(true, other), None);
+        s.over = true;
+        assert_eq!(s.spectator_host(true, host), None);
     }
 
     #[test]

@@ -460,7 +460,7 @@ fn listen(heard: Heard, time: Res<Time>, mut queue: ResMut<Queue>, mut memory: L
         *memory = Memory {
             round: heard.member.round,
             notice: heard.tasks.notice.0,
-            noted: heard.noted.0.clone(),
+            noted: heard.noted.saved.clone(),
             refusal: std::mem::take(&mut memory.refusal),
             ..default()
         };
@@ -478,8 +478,8 @@ fn listen(heard: Heard, time: Res<Time>, mut queue: ResMut<Queue>, mut memory: L
             queue.once.push(Cue::here(Sound::Refused));
         }
     }
-    if memory.noted != heard.noted.0 {
-        memory.noted.clone_from(&heard.noted.0);
+    if memory.noted != heard.noted.saved {
+        memory.noted.clone_from(&heard.noted.saved);
         if !memory.noted.is_empty() {
             queue.once.push(Cue::here(Sound::Button));
         }

@@ -15,7 +15,7 @@
 //!   continues, so perpendicular walls meet without a notch.
 //! - Mock doors are decor: a thin panel on one face of a wall, never an obstacle.
 //! - Workplaces (stage 5) are laid out last, around everything else: [`super::stations`].
-//! - Spawn points: 8 per assembly zone, derived from the layout alone, facing each other.
+//! - Spawn points: one at each private barracks door, eight in other assembly zones.
 //!
 //! Nothing here is sent over the network; [`WorldDescription::digest`] is for comparison only.
 
@@ -44,6 +44,9 @@ pub const DECOR_DEPTH_MM: u32 = 20;
 /// Full height of the temporary probe capsule (not the stage 4 character).
 pub const PROBE_HEIGHT_MM: u32 = 1800;
 pub const SPAWNS_PER_ZONE: usize = 8;
+pub const BARRACKS_SPAWNS: usize = 10;
+/// Centre of a standing employee, measured inward from their private door's wall.
+pub const PRIVATE_SPAWN_OFFSET_MM: i64 = 1500;
 /// Spawn capsules keep this far apart (centre to centre).
 pub const SPAWN_SPACING_MM: u32 = 800;
 /// Spawn points keep this far from any door opening.
@@ -953,7 +956,68 @@ fn assembly_zones(map: &MapDescription) -> Result<Vec<(u8, Rect)>, WorldError> {
         .collect()
 }
 
-/// The planned eight points of each assembly zone: two rows of four along the zone's long
+/// Count of private doors (legacy diagnostic maps have none).
+fn spawn_count(map: &MapDescription, room: u8) -> usize {
+    if room == super::scene::BARRACKS
+        && map
+            .doors
+            .iter()
+            .any(|d| d.room == room && d.kind == DoorKind::Decorative)
+    {
+        BARRACKS_SPAWNS
+    } else {
+        SPAWNS_PER_ZONE
+    }
+}
+
+/// One spawn for each decorative private room door, facing inward into the hall.
+/// The same door and the same centre are computed on the server and client.
+fn private_spawns(map: &MapDescription, room: u8) -> Result<Vec<SpawnPoint>, WorldError> {
+    let mut points = Vec::new();
+    if room != super::scene::BARRACKS {
+        return Ok(points);
+    }
+    let layout = map.room(room).ok_or(WorldError::Spawn {
+        room,
+        index: 0,
+        reason: "missing barracks",
+    })?;
+    for (index, door) in map
+        .doors
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| d.room == room && d.kind == DoorKind::Decorative)
+    {
+        let cells = door
+            .inside_cells(layout.rect)
+            .filter(|c| !c.is_empty())
+            .ok_or(WorldError::Door(index))?;
+        let (axis, line, first) = edge_place(cells[0], door.side);
+        let along = first as i64 * CELL + door.width as i64 * CELL / 2;
+        let edge = line as i64 * CELL;
+        let (x, y) = match axis {
+            Axis::X => (along, edge),
+            Axis::Y => (edge, along),
+        };
+        let (dx, dy) = door.side.opposite().step();
+        let facing = match door.side.opposite() {
+            Side::MaxX => 0,
+            Side::MaxY => 2,
+            Side::MinX => 4,
+            Side::MinY => 6,
+        };
+        points.push(SpawnPoint {
+            room,
+            x: (x + dx as i64 * PRIVATE_SPAWN_OFFSET_MM) as u32,
+            y: (y + dy as i64 * PRIVATE_SPAWN_OFFSET_MM) as u32,
+            facing,
+        });
+    }
+    points.sort_by_key(|s| (s.x, s.y, s.facing));
+    Ok(points)
+}
+
+/// The planned eight points of other assembly zones: two rows of four along the zone's long
 /// axis (the main corridor's axis for a square zone), facing each other across the middle.
 /// A narrow hall (barracks, ≤ 5 m) spreads them out; a wide room keeps them together.
 pub fn ideal_spawns(map: &MapDescription) -> Result<Vec<SpawnPoint>, WorldError> {
@@ -964,6 +1028,11 @@ pub fn ideal_spawns(map: &MapDescription) -> Result<Vec<SpawnPoint>, WorldError>
         .is_none_or(|z| z.rect.width >= z.rect.depth);
     let mut out = Vec::new();
     for (room, area) in assembly_zones(map)? {
+        let private = private_spawns(map, room)?;
+        if !private.is_empty() {
+            out.extend(private);
+            continue;
+        }
         let (w, d) = (area.x1 - area.x0, area.y1 - area.y0);
         let along_x = if w != d { w > d } else { main_axis_x };
         let (offset, step) = if w.min(d) <= 5 * CELL {
@@ -1005,7 +1074,7 @@ fn spawns(map: &MapDescription, world: &WorldDescription) -> Result<Vec<SpawnPoi
     for (room, area) in assembly_zones(map)? {
         let zone = ZoneProbe::new(area, world);
         let planned: Vec<_> = ideal.iter().filter(|p| p.room == room).collect();
-        if planned.len() != SPAWNS_PER_ZONE {
+        if planned.len() != spawn_count(map, room) {
             return Err(WorldError::Spawn {
                 room,
                 index: 0,
@@ -1019,6 +1088,9 @@ fn spawns(map: &MapDescription, world: &WorldDescription) -> Result<Vec<SpawnPoi
             let (px, py) = (plan.x as i64, plan.y as i64);
             let spot = if fits(px, py) {
                 Some((px, py))
+            } else if spawn_count(map, room) == BARRACKS_SPAWNS {
+                // A private-door spawn must stay at its door; regenerate an invalid map.
+                None
             } else {
                 let mut candidates: Vec<(i64, i64)> = (0..)
                     .map(|i| area.x0 + SPAWN_SEARCH_MM / 2 + i * SPAWN_SEARCH_MM)

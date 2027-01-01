@@ -1,6 +1,6 @@
 import { useState, useEffect } from "react";
 import type { BevyStyle } from "bevy-react/jsx";
-import { emit, on, type DayState, type WorkState } from "./bevy";
+import { emit, on, type DayState, type WorkState, type SpectatorState } from "./bevy";
 
 const green = "#69ff9c", white = "#e1ffea", soft = "#a0dfaf", edge = "#318653", warning = "#ffbc70";
 const row: BevyStyle = {flexDirection:"row",alignItems:"center",justifyContent:"spaceBetween",gap:10};
@@ -29,6 +29,22 @@ function Metric({name,n,max}:{name:string;n:number;max:number}){
  return <node style={column}><node style={row}><T value={name}/><T color={green} value={n+" / "+max}/></node>
   <node style={{height:9,backgroundColor:"#215035"}}><node style={{height:9,width:Math.min(100,n*100/max)+"%",backgroundColor:green}}/></node></node>
 }
+/** The dev host's read-only MID, independent of the employee's private data. */
+export function DebugMid({inspection:s}:{inspection:SpectatorState}) {
+  const [index,select]=useState(0);
+  useEffect(()=>select(0),[s.target]);
+  const task=s.tasks[index]??s.tasks[0];
+  return <surface target="mid.local"><node style={frame}>
+    <node style={row}><T size={30} color={warning} value="DEV / SPECTATOR TASKS"/><T size={22} color={green} value="READ ONLY"/></node>
+    <T size={27} value={s.target|| (s.pending?"Requesting tasks…":"No player or bot within 3 m")}/>
+    {task?<node style={{...row,justifyContent:"center",gap:22}}>
+      <node style={{...column,width:436}}>{s.tasks.map((t,i)=><Key key={t.title+i} wide active={t===task} name={t.title+" / "+states[t.state]} hit={()=>select(i)}/>)}</node>
+      <node style={card}><T value={task.title} size={30}/><T value={states[task.state]+" / +"+task.points} color={green}/><T value={task.step}/></node>
+    </node>:<node style={{...card,width:"100%"}}><T value={s.target?"No assigned tasks.":s.pending?"Waiting for server…":"Approach a character and open Tab again."}/></node>}
+    <node style={row}><T size={21} color={soft} value="Server-authoritative assignments"/><T size={21} color={green} value="TAB / ESC: CLOSE"/></node>
+  </node></surface>;
+}
+
 type Props={work:WorkState;day:DayState;doppelganger:boolean;power:string;balance:number|null};
 export function Mid({work:w,day:d,doppelganger:dp,power,balance}:Props){
  const [page,set]=useState(0),[index,select]=useState(0),[chapter,read]=useState(0),[volume,level]=useState(70);

@@ -1,7 +1,7 @@
 //! Seeded, grid-based map generation for the server.
 //!
 //! Stage 3.2 fixed the core (laboratory, main corridor, main exit, storage). Stage 3.3 builds
-//! the rest by the design rules: barracks with an inner corridor and closed sections, the
+//! the rest by the design rules: barracks with a central aisle and visual private room doors, the
 //! security and communications rooms on one stretch of corridor, containment with its cell
 //! behind armored glass, 3 m corridors routed by a full 3 × 3 footprint into one network that
 //! grows from the laboratory's north and south doors, and decorative toilet doors. A map is
@@ -70,9 +70,8 @@ const TOILET_DOORS: usize = 3;
 const TOILET_CLEAR_WALL: usize = 2;
 /// Minimum distance between two toilet doors, in cells.
 const TOILET_SPACING: usize = 4;
-/// Barracks sections are 3 × 3 m on both sides of a 4 m inner corridor (3.2 decision 5).
+/// A private door every three metres along either long wall. No room is generated behind it.
 const SECTION_WIDTH: usize = 3;
-const SECTION_DEPTH: usize = 3;
 /// Depth of the containment cell behind the armored glass.
 const GLASS_DEPTH: usize = 2;
 const PAIR_GAP: usize = 3;
@@ -294,7 +293,7 @@ impl MapGenerator {
     /// interiors since 3.3).
     pub fn description(&self, settings: &MapSettings) -> contract::MapDescription {
         let rooms = self.rooms.iter().map(|placed| placed.layout()).collect();
-        let doors = self
+        let mut doors: Vec<DoorLayout> = self
             .doors
             .iter()
             .filter_map(|door| {
@@ -313,6 +312,27 @@ impl MapGenerator {
                 })
             })
             .collect();
+        if let Some(barracks) = self.room(Room::Barracks).map(|p| p.layout()) {
+            let (width, length) = barracks.local_size();
+            for x in (1..width).step_by(SECTION_WIDTH) {
+                for (y, side) in [(0, Side::MinY), (length - 1, Side::MaxY)] {
+                    let Some((cell, side)) = barracks.local_edge(x, y, side) else {
+                        continue;
+                    };
+                    let start = match side {
+                        Side::MinX | Side::MaxX => cell.y - barracks.rect.y,
+                        Side::MinY | Side::MaxY => cell.x - barracks.rect.x,
+                    };
+                    doors.push(DoorLayout {
+                        room: barracks.id,
+                        side,
+                        start,
+                        width: 1,
+                        kind: DoorKind::Decorative,
+                    });
+                }
+            }
+        }
         contract::MapDescription {
             algorithm: contract::MAP_ALGORITHM_VERSION,
             seed: self.seed,
@@ -521,14 +541,14 @@ impl MapGenerator {
         None
     }
 
-    /// Barracks 15 × 10: a 4 m inner corridor along the 15 m side (the second assembly zone)
-    /// between two rows of five closed 3 × 3 sections. Entrances at both 10 m ends.
+    /// Barracks 15 × 6: a 4 m assembly aisle with solid private-room facades on both sides.
+    /// The private rooms are implied by their doors and do not consume walkable space.
     fn place_barracks<R: Rng>(&mut self, size: RoomSize, rng: &mut R) -> Result<(), String> {
         let (width, length) = (size.width, size.height);
-        let hall = length
-            .checked_sub(2 * SECTION_DEPTH)
-            .filter(|&hall| hall >= ROOM_DOOR_WIDTH + 2 && width % SECTION_WIDTH == 0)
-            .ok_or("barracks interior does not fit its size")?;
+        let hall = 4;
+        if length < hall || width % SECTION_WIDTH != 0 {
+            return Err("barracks aisle does not fit its size".into());
+        }
         let size = turned(size, TURNS[rng.random_range(0..4)]);
         let area = self
             .find_spot(size.width, size.height, rng, |_, _| true)
@@ -536,51 +556,9 @@ impl MapGenerator {
         self.write_room(size, area.x as usize, area.y as usize);
         let room = self.room(Room::Barracks).expect("just placed").layout();
 
-        let (w, front, back) = (
-            width as u8,
-            SECTION_DEPTH as u8,
-            (SECTION_DEPTH + hall) as u8,
-        );
-        let (last_x, last_y) = (w - 1, length as u8 - 1);
-        let partition = BarrierKind::Partition;
-        // Front walls of both rows, then the walls between neighbouring sections.
-        self.add_barrier(
-            room,
-            partition,
-            (0, front - 1),
-            (last_x, front - 1),
-            Side::MaxY,
-        )?;
-        self.add_barrier(
-            room,
-            partition,
-            (0, back - 1),
-            (last_x, back - 1),
-            Side::MaxY,
-        )?;
-        for divider in (SECTION_WIDTH as u8..w).step_by(SECTION_WIDTH) {
-            let x = divider - 1;
-            self.add_barrier(room, partition, (x, 0), (x, front - 1), Side::MaxX)?;
-            self.add_barrier(room, partition, (x, back), (x, last_y), Side::MaxX)?;
-        }
-        for section in (0..w).step_by(SECTION_WIDTH) {
-            let x = section + SECTION_WIDTH as u8 / 2;
-            for y in [front - 1, back - 1] {
-                let (cell, side) = room
-                    .local_edge(x, y, Side::MaxY)
-                    .ok_or("bad section door")?;
-                self.mock_doors.push(MockDoor {
-                    kind: MockDoorKind::SectionDoor,
-                    segment: GridSegment::edge(cell, side),
-                });
-            }
-        }
-        for x in 0..w {
-            for y in (0..front).chain(back..=last_y) {
-                let cell = room.local_cell(x, y).ok_or("bad section cell")?;
-                self.closed[cell.generator_index()] = true;
-            }
-        }
+        let (w, front) = (width as u8, ((length - hall) / 2) as u8);
+        let last_x = w - 1;
+        // Preserve the central assembly rows and both end entrances.
         let hall_rect = room
             .local_rect(LocalRect {
                 x: 0,
@@ -2005,14 +1983,14 @@ mod tests {
             }
         }
 
-        // Barracks: 4 m hall as the second assembly zone, 5 + 5 closed sections.
+        // Barracks: 4 m assembly aisle, decorative private-room doors on solid long walls.
         let barracks = layout(Room::Barracks);
         let (width, length) = barracks.local_size();
-        assert_eq!((width, length), (15, 10));
+        assert_eq!((width, length), (15, 6));
         let hall = barracks
             .local_rect(LocalRect {
                 x: 0,
-                y: 3,
+                y: 1,
                 width: 15,
                 length: 4,
             })
@@ -2030,15 +2008,40 @@ mod tests {
                 .filter(|barrier| barrier.kind == BarrierKind::Partition)
                 .map(|barrier| barrier.segment),
         );
-        assert_eq!(partitions.len(), 2 * 15 + 2 * 4 * 3, "seed {seed}");
+        assert!(
+            partitions.is_empty(),
+            "seed {seed}: obsolete closed section walls"
+        );
         let sections: Vec<_> = map
             .mock_doors
             .iter()
             .filter(|door| door.kind == MockDoorKind::SectionDoor)
             .collect();
-        assert_eq!(sections.len(), 10, "seed {seed}");
-        for door in &sections {
-            assert!(edges([door.segment]).is_subset(&partitions), "seed {seed}");
+        assert!(
+            sections.is_empty(),
+            "seed {seed}: obsolete decorative doors"
+        );
+        let private: Vec<_> = map
+            .doors
+            .iter()
+            .filter(|d| d.room == barracks.id && d.kind == DoorKind::Decorative)
+            .collect();
+        assert_eq!(private.len(), 10, "seed {seed}: ten implied private rooms");
+        let graph = passage::PassageGraph::new(&map);
+        let long_sides = [
+            barracks.turn.apply_side(Side::MinY),
+            barracks.turn.apply_side(Side::MaxY),
+        ];
+        for side in long_sides {
+            assert_eq!(private.iter().filter(|d| d.side == side).count(), 5);
+        }
+        for d in private {
+            assert!(
+                d.inside_cells(barracks.rect)
+                    .unwrap()
+                    .iter()
+                    .all(|&c| !graph.open(c, d.side))
+            );
         }
         let entrances = regular(Room::Barracks);
         assert!((1..=2).contains(&entrances.len()), "seed {seed}");

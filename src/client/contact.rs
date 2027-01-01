@@ -12,11 +12,9 @@ use bevy::core_pipeline::core_3d::{main_opaque_pass_3d, main_transparent_pass_3d
 use bevy::core_pipeline::prepass::{DepthPrepass, ViewPrepassTextures};
 use bevy::core_pipeline::schedule::Core3d;
 use bevy::render::camera::ExtractedCamera;
-use bevy::render::diagnostic::RecordDiagnostics;
 use bevy::render::extract_component::{ExtractComponent, ExtractComponentPlugin};
 use bevy::render::render_resource::binding_types::{
-    texture_2d, texture_depth_2d, texture_depth_2d_multisampled, texture_storage_2d,
-    uniform_buffer_sized,
+    texture_2d, texture_depth_2d, texture_depth_2d_multisampled, uniform_buffer_sized,
 };
 use bevy::render::render_resource::*;
 use bevy::render::renderer::{RenderContext, RenderDevice, ViewQuery};
@@ -33,31 +31,6 @@ const SHADERS: [Handle<Shader>; 2] = [
     uuid_handle!("6f2c1f0e-6a55-4b0e-9a7d-0c9b3b1d5e22"),
 ];
 const SHADE: TextureFormat = TextureFormat::R8Unorm;
-const BLUR_SHADER: Handle<Shader> = uuid_handle!("6f2c1f0e-6a55-4b0e-9a7d-0c9b3b1d5e25");
-fn gather_requested() -> bool {
-    linear_contact_requested()
-        && !compute_contact_requested()
-        && !(doppely::perf::enabled()
-            && std::env::args_os().any(|a| a == "--perf-contact-blend-reference"))
-}
-fn rays_requested() -> bool {
-    linear_contact_requested()
-        && doppely::perf::enabled()
-        && std::env::args_os().any(|a| a == "--perf-contact-rays")
-}
-fn compute_contact_requested() -> bool {
-    linear_contact_requested()
-        && doppely::perf::enabled()
-        && std::env::args_os().any(|a| a == "--perf-contact-compute")
-}
-const DEPTH_SHADERS: [Handle<Shader>; 2] = [
-    uuid_handle!("6f2c1f0e-6a55-4b0e-9a7d-0c9b3b1d5e23"),
-    uuid_handle!("6f2c1f0e-6a55-4b0e-9a7d-0c9b3b1d5e24"),
-];
-
-fn linear_contact_requested() -> bool {
-    !(doppely::perf::enabled() && std::env::args_os().any(|arg| arg == "--perf-contact-reference"))
-}
 
 /// On the camera of the world.
 #[derive(Component, ExtractComponent, Clone, Copy)]
@@ -68,6 +41,7 @@ pub struct ContactShadows {
     /// How far things shade each other, metres.
     pub radius: f32,
     pub strength: f32,
+    pub samples: u32,
 }
 
 impl Default for ContactShadows {
@@ -75,6 +49,7 @@ impl Default for ContactShadows {
         Self {
             radius: 1.0,
             strength: 5.0,
+            samples: 18,
         }
     }
 }
@@ -84,23 +59,12 @@ struct Layouts {
     /// Of the depth with one and with several samples.
     look: [BindGroupLayoutDescriptor; 2],
     blend: [BindGroupLayoutDescriptor; 2],
-    linear: [BindGroupLayoutDescriptor; 2],
-    use_linear: bool,
-    blur: BindGroupLayoutDescriptor,
-    use_compute: bool,
-    use_gather: bool,
-    sampler: Sampler,
     fullscreen: FullscreenShader,
 }
 
 #[derive(Component)]
 pub struct Shade {
     texture: CachedTexture,
-    linear_texture: Option<CachedTexture>,
-    linear_pipeline: Option<CachedRenderPipelineId>,
-    blurred: Option<CachedTexture>,
-    blur_pipeline: Option<CachedComputePipelineId>,
-    size: UVec2,
     look: CachedRenderPipelineId,
     blend: CachedRenderPipelineId,
     several: usize,
@@ -109,7 +73,7 @@ pub struct Shade {
 
 /// The depth is read with the number 0 behind the place: a sample of the one, a level of the other.
 fn sources() -> [String; 2] {
-    let one = include_str!("contact_reference.wgsl");
+    let one = include_str!("contact.wgsl");
     let several = one.replace("texture_depth_2d", "texture_depth_multisampled_2d");
     [one.into(), several]
 }
@@ -126,51 +90,8 @@ impl Plugin for ContactPlugin {
             return;
         }
         let mut shaders = app.world_mut().resource_mut::<Assets<Shader>>();
-        let selected = if linear_contact_requested() {
-            let mut source = include_str!("contact.wgsl").to_owned();
-            if rays_requested() {
-                source = source.replace(
-                    "sum += fade * fade * above / sqrt(far + 0.0001);",
-                    "if far < wide && above > 0.0 { sum += fade * fade * above * inverseSqrt(far + 0.0001); }",
-                );
-            }
-            if gather_requested() {
-                source.push_str(include_str!("contact_gather.wgsl"));
-            }
-            if compute_contact_requested() {
-                source.push_str(include_str!("contact_filtered.wgsl"));
-            }
-            [source.clone(), source]
-        } else {
-            sources()
-        };
-        if compute_contact_requested() {
-            shaders
-                .insert(
-                    &BLUR_SHADER,
-                    Shader::from_wgsl(
-                        include_str!("contact_blur.wgsl"),
-                        "client/contact_blur.wgsl",
-                    ),
-                )
-                .expect("compute shader");
-        }
-        for (shader, source) in SHADERS.iter().zip(selected) {
-            shaders
-                .insert(shader, Shader::from_wgsl(source, "client/contact.wgsl"))
-                .expect("a shader of its own");
-        }
-        let one = include_str!("contact_depth.wgsl");
-        let depth_sources = [
-            one.to_owned(),
-            one.replace("texture_depth_2d", "texture_depth_multisampled_2d"),
-        ];
-        for (shader, source) in DEPTH_SHADERS.iter().zip(depth_sources) {
-            shaders
-                .insert(
-                    shader,
-                    Shader::from_wgsl(source, "client/contact_depth.wgsl"),
-                )
+        for (shader, source) in SHADERS.iter().zip(sources()) {
+            (shaders.insert(shader, Shader::from_wgsl(source, "client/contact.wgsl")))
                 .expect("a shader of its own");
         }
         app.add_plugins(ExtractComponentPlugin::<ContactShadows>::default());
@@ -222,6 +143,7 @@ fn spot() -> Mesh {
 #[allow(clippy::type_complexity)]
 fn lie_under(
     bones: Query<(&GlobalTransform, &InheritedVisibility), Without<Under>>,
+    graphics: Option<Res<super::graphics::GraphicsSettings>>,
     mut spots: Query<(
         Entity,
         &Under,
@@ -255,15 +177,17 @@ fn lie_under(
         }
         *place = Transform::from_translation(bone.translation().with_y(0.022));
         *global = (*place).into();
-        seen.set_if_neq(if shown.get() {
-            Visibility::Inherited
-        } else {
-            Visibility::Hidden
-        });
+        seen.set_if_neq(
+            if shown.get() && graphics.as_ref().is_none_or(|s| s.shadows > 0) {
+                Visibility::Inherited
+            } else {
+                Visibility::Hidden
+            },
+        );
     }
 }
 
-fn layouts(mut commands: Commands, fullscreen: Res<FullscreenShader>, device: Res<RenderDevice>) {
+fn layouts(mut commands: Commands, fullscreen: Res<FullscreenShader>) {
     let depth = |several: bool| {
         if several {
             texture_depth_2d_multisampled()
@@ -271,29 +195,12 @@ fn layouts(mut commands: Commands, fullscreen: Res<FullscreenShader>, device: Re
             texture_depth_2d()
         }
     };
-    let use_linear = linear_contact_requested();
-    let input = |several| {
-        if use_linear {
-            texture_2d(TextureSampleType::Float { filterable: false })
-        } else {
-            depth(several)
-        }
-    };
-    let linear = |several| {
-        BindGroupLayoutDescriptor::new(
-            "contact linear depth",
-            &BindGroupLayoutEntries::sequential(
-                ShaderStages::FRAGMENT,
-                (depth(several), uniform_buffer_sized(false, None)),
-            ),
-        )
-    };
     let look = |several| {
         BindGroupLayoutDescriptor::new(
             "contact look",
             &BindGroupLayoutEntries::sequential(
                 ShaderStages::FRAGMENT,
-                (input(several), uniform_buffer_sized(false, None)),
+                (depth(several), uniform_buffer_sized(false, None)),
             ),
         )
     };
@@ -303,12 +210,9 @@ fn layouts(mut commands: Commands, fullscreen: Res<FullscreenShader>, device: Re
             &BindGroupLayoutEntries::sequential(
                 ShaderStages::FRAGMENT,
                 (
-                    input(several),
+                    depth(several),
                     uniform_buffer_sized(false, None),
                     texture_2d(TextureSampleType::Float { filterable: false }),
-                    bevy::render::render_resource::binding_types::sampler(
-                        SamplerBindingType::NonFiltering,
-                    ),
                 ),
             ),
         )
@@ -316,28 +220,6 @@ fn layouts(mut commands: Commands, fullscreen: Res<FullscreenShader>, device: Re
     commands.insert_resource(Layouts {
         look: [false, true].map(look),
         blend: [false, true].map(blend),
-        linear: [false, true].map(linear),
-        use_linear,
-        blur: BindGroupLayoutDescriptor::new(
-            "contact tiled blur",
-            &BindGroupLayoutEntries::sequential(
-                ShaderStages::COMPUTE,
-                (
-                    texture_2d(TextureSampleType::Float { filterable: false }),
-                    texture_2d(TextureSampleType::Float { filterable: false }),
-                    texture_storage_2d(TextureFormat::R32Float, StorageTextureAccess::WriteOnly),
-                ),
-            ),
-        ),
-        use_compute: compute_contact_requested(),
-        use_gather: gather_requested(),
-        sampler: device.create_sampler(&SamplerDescriptor {
-            address_mode_u: AddressMode::ClampToEdge,
-            address_mode_v: AddressMode::ClampToEdge,
-            mag_filter: FilterMode::Nearest,
-            min_filter: FilterMode::Nearest,
-            ..default()
-        }),
         fullscreen: fullscreen.clone(),
     });
 }
@@ -356,11 +238,13 @@ fn prepare(
     device: Res<RenderDevice>,
     mut textures: ResMut<TextureCache>,
     // Of the two passes, for the format and the samples they were made for.
-    mut made: Local<Option<(TextureFormat, u32, [CachedRenderPipelineId; 3])>>,
-    mut made_compute: Local<Option<CachedComputePipelineId>>,
+    mut made: Local<Option<(TextureFormat, u32, [CachedRenderPipelineId; 2])>>,
     mut commands: Commands,
 ) {
     for (entity, camera, view, msaa, wanted) in &views {
+        if wanted.samples == 0 {
+            continue;
+        }
         let Some(size) = camera.physical_target_size else {
             continue;
         };
@@ -368,28 +252,25 @@ fn prepare(
         let several = usize::from(samples > 1);
         let key = (view.target_format, samples);
         let known = made.filter(|(format, samples, _)| (*format, *samples) == key);
-        let [look, blend, linear] = match known {
+        let [look, blend] = match known {
             Some((.., ids)) => ids,
             None => {
-                let pass = |entry: &'static str,
-                            layout: &BindGroupLayoutDescriptor,
-                            target,
-                            count,
-                            shader: Handle<Shader>| {
-                    cache.queue_render_pipeline(RenderPipelineDescriptor {
-                        label: Some(entry.into()),
-                        layout: vec![layout.clone()],
-                        vertex: layouts.fullscreen.to_vertex_state(),
-                        multisample: MultisampleState { count, ..default() },
-                        fragment: Some(FragmentState {
-                            shader,
-                            entry_point: Some(entry.into()),
-                            targets: vec![Some(target)],
+                let pass =
+                    |entry: &'static str, layout: &BindGroupLayoutDescriptor, target, count| {
+                        cache.queue_render_pipeline(RenderPipelineDescriptor {
+                            label: Some(entry.into()),
+                            layout: vec![layout.clone()],
+                            vertex: layouts.fullscreen.to_vertex_state(),
+                            multisample: MultisampleState { count, ..default() },
+                            fragment: Some(FragmentState {
+                                shader: SHADERS[several].clone(),
+                                entry_point: Some(entry.into()),
+                                targets: vec![Some(target)],
+                                ..default()
+                            }),
                             ..default()
-                        }),
-                        ..default()
-                    })
-                };
+                        })
+                    };
                 // What is there times what comes.
                 let times = BlendComponent {
                     src_factor: BlendFactor::Zero,
@@ -410,37 +291,8 @@ fn prepare(
                     write_mask: ColorWrites::COLOR,
                 };
                 let ids = [
-                    pass(
-                        "look",
-                        &layouts.look[several],
-                        look,
-                        1,
-                        SHADERS[several].clone(),
-                    ),
-                    pass(
-                        if layouts.use_compute {
-                            "filtered_blend"
-                        } else if layouts.use_gather {
-                            "gather_blend"
-                        } else {
-                            "blend"
-                        },
-                        &layouts.blend[several],
-                        blend,
-                        samples,
-                        SHADERS[several].clone(),
-                    ),
-                    pass(
-                        "linearize",
-                        &layouts.linear[several],
-                        ColorTargetState {
-                            format: TextureFormat::R32Float,
-                            blend: None,
-                            write_mask: ColorWrites::ALL,
-                        },
-                        1,
-                        DEPTH_SHADERS[several].clone(),
-                    ),
+                    pass("look", &layouts.look[several], look, 1),
+                    pass("blend", &layouts.blend[several], blend, samples),
                 ];
                 *made = Some((key.0, key.1, ids));
                 ids
@@ -463,55 +315,6 @@ fn prepare(
                 view_formats: &[],
             },
         );
-        let linear_texture = layouts.use_linear.then(|| {
-            textures.get(
-                &device,
-                TextureDescriptor {
-                    label: Some("contact linear depth"),
-                    size: Extent3d {
-                        width: size.x.max(1),
-                        height: size.y.max(1),
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: TextureDimension::D2,
-                    format: TextureFormat::R32Float,
-                    usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                },
-            )
-        });
-        let blur_pipeline = layouts.use_compute.then(|| {
-            *made_compute.get_or_insert_with(|| {
-                cache.queue_compute_pipeline(ComputePipelineDescriptor {
-                    label: Some("contact tiled blur".into()),
-                    layout: vec![layouts.blur.clone()],
-                    shader: BLUR_SHADER.clone(),
-                    entry_point: Some("blur".into()),
-                    ..default()
-                })
-            })
-        });
-        let blurred = layouts.use_compute.then(|| {
-            textures.get(
-                &device,
-                TextureDescriptor {
-                    label: Some("contact filtered"),
-                    size: Extent3d {
-                        width: size.x.max(1),
-                        height: size.y.max(1),
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: TextureDimension::D2,
-                    format: TextureFormat::R32Float,
-                    usage: TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                },
-            )
-        });
         let lens = view.clip_from_view;
         // `Eye` of the shader: half of the view one metre ahead, the near plane, the height of the
         // picture, and what is wanted; filled up to whole sixteen bytes.
@@ -522,7 +325,7 @@ fn prepare(
             size.y as f32,
             wanted.radius,
             wanted.strength,
-            0.0,
+            wanted.samples as f32,
             0.0,
         ]
         .into_iter()
@@ -535,11 +338,6 @@ fn prepare(
         });
         commands.entity(entity).insert(Shade {
             texture,
-            linear_texture,
-            linear_pipeline: layouts.use_linear.then_some(linear),
-            blurred,
-            blur_pipeline,
-            size,
             look,
             blend,
             several,
@@ -549,12 +347,15 @@ fn prepare(
 }
 
 fn shade(
-    view: ViewQuery<(&ViewTarget, &ViewPrepassTextures, &Shade)>,
+    view: ViewQuery<(&ViewTarget, &ViewPrepassTextures, &Shade, &ContactShadows)>,
     layouts: Res<Layouts>,
     cache: Res<PipelineCache>,
     mut ctx: RenderContext,
 ) {
-    let (target, prepass, shade) = view.into_inner();
+    let (target, prepass, shade, wanted) = view.into_inner();
+    if wanted.samples == 0 {
+        return;
+    }
     let (Some(look), Some(blend), Some(depth)) = (
         cache.get_render_pipeline(shade.look),
         cache.get_render_pipeline(shade.blend),
@@ -562,55 +363,16 @@ fn shade(
     ) else {
         return;
     };
-    let diagnostics = ctx.diagnostic_recorder();
-    let diagnostics = diagnostics.as_deref();
     let eye = shade.eye.as_entire_binding();
-    // Decode the very same depth sample once into an R32Float full-resolution target.
-    // Both passes then reuse it instead of reading MSAA depth and dividing for every tap.
-    let input_depth =
-        if let (Some(texture), Some(pipeline)) = (&shade.linear_texture, shade.linear_pipeline) {
-            let Some(pipeline) = cache.get_render_pipeline(pipeline) else {
-                return;
-            };
-            let group = ctx.render_device().create_bind_group(
-                "contact linear depth",
-                &cache.get_bind_group_layout(&layouts.linear[shade.several]),
-                &BindGroupEntries::sequential((depth, eye.clone())),
-            );
-            let mut pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
-                label: Some("contact linear depth"),
-                color_attachments: &[Some(RenderPassColorAttachment {
-                    view: &texture.default_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: Operations::default(),
-                })],
-                ..default()
-            });
-            let span = diagnostics.pass_span(&mut pass, "doppely_contact_depth");
-            pass.set_render_pipeline(pipeline);
-            pass.set_bind_group(0, &group, &[]);
-            pass.draw(0..3, 0..1);
-            span.end(&mut pass);
-            drop(pass);
-            &texture.default_view
-        } else {
-            depth
-        };
     let around = ctx.render_device().create_bind_group(
         "contact look",
         &cache.get_bind_group_layout(&layouts.look[shade.several]),
-        &BindGroupEntries::sequential((input_depth, eye.clone())),
+        &BindGroupEntries::sequential((depth, eye.clone())),
     );
-    let output = shade
-        .blurred
-        .as_ref()
-        .map(|t| &t.default_view)
-        .unwrap_or(&shade.texture.default_view);
     let smooth = ctx.render_device().create_bind_group(
         "contact blend",
         &cache.get_bind_group_layout(&layouts.blend[shade.several]),
-        &BindGroupEntries::sequential((input_depth, eye, output, &layouts.sampler)),
+        &BindGroupEntries::sequential((depth, eye, &shade.texture.default_view)),
     );
     {
         let mut pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
@@ -623,47 +385,18 @@ fn shade(
             })],
             ..default()
         });
-        let span = diagnostics.pass_span(&mut pass, "doppely_contact_look");
         pass.set_render_pipeline(look);
         pass.set_bind_group(0, &around, &[]);
         pass.draw(0..3, 0..1);
-        span.end(&mut pass);
-    }
-    if let (Some(filtered), Some(pipeline)) = (&shade.blurred, shade.blur_pipeline) {
-        let Some(pipeline) = cache.get_compute_pipeline(pipeline) else {
-            return;
-        };
-        let group = ctx.render_device().create_bind_group(
-            "contact tiled blur",
-            &cache.get_bind_group_layout(&layouts.blur),
-            &BindGroupEntries::sequential((
-                input_depth,
-                &shade.texture.default_view,
-                &filtered.default_view,
-            )),
-        );
-        let mut pass = ctx
-            .command_encoder()
-            .begin_compute_pass(&ComputePassDescriptor {
-                label: Some("contact tiled blur"),
-                timestamp_writes: None,
-            });
-        let span = diagnostics.time_span(&mut pass, "doppely_contact_tiled");
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &group, &[]);
-        pass.dispatch_workgroups(shade.size.x.div_ceil(8), shade.size.y.div_ceil(8), 1);
-        span.end(&mut pass);
     }
     let mut pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
         label: Some("contact blend"),
         color_attachments: &[Some(target.get_color_attachment())],
         ..default()
     });
-    let span = diagnostics.pass_span(&mut pass, "doppely_contact_blend");
     pass.set_render_pipeline(blend);
     pass.set_bind_group(0, &smooth, &[]);
     pass.draw(0..3, 0..1);
-    span.end(&mut pass);
 }
 
 #[cfg(test)]
@@ -684,25 +417,6 @@ mod tests {
         }
         assert!(RINGS.is_sorted_by(|a, b| a.0 < b.0 && a.1 > b.1));
         assert_eq!(RINGS[3].1, 0.0);
-    }
-
-    #[test]
-    fn linear_shader_has_identical_shading_math() {
-        let reference = include_str!("contact_reference.wgsl");
-        let expected = reference
-            .replace(
-                "var depth: texture_depth_2d;",
-                "var depth: texture_2d<f32>;",
-            )
-            .replace(
-                "return eye.near / max(textureLoad(depth, at, 0), 0.00001);",
-                "return textureLoad(depth, at, 0).r;",
-            );
-        assert_eq!(include_str!("contact.wgsl"), expected);
-        assert!(
-            include_str!("contact_depth.wgsl")
-                .contains("eye.near / max(textureLoad(depth, vec2<i32>(position.xy), 0), 0.00001)")
-        );
     }
 
     #[test]

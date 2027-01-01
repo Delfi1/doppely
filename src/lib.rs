@@ -23,7 +23,8 @@ pub mod work;
 // Version 5 (stage 5) adds workplaces, items and personal task lists.
 // Version 6 (stage 6) adds the working day: its clock, the screen on the arm and the results.
 // Version 11 (stage 10) adds the serum, the injector and the ends of a match.
-pub const PROTOCOL_ID: u64 = 12;
+// Version 13: dev-only authenticated spectator request/reply and capability.
+pub const PROTOCOL_ID: u64 = 15;
 /// A connection is given up after this long without a packet. The client puts it into its token,
 /// so both sides keep to it; the library's own 3 s are less than a busy computer may freeze for.
 pub const SILENCE_SECS: i32 = 15;

@@ -478,7 +478,45 @@ impl Shift {
         for id in people {
             let mut jobs = Vec::new();
             let haul = !crates.is_empty() && !zones.is_empty();
-            for kind in assignment(morning.day, haul, &mut shift.rng) {
+            let desired = match morning.day {
+                1 => 3,
+                2..=6 => 5,
+                _ => 0,
+            };
+            let mut candidates = assignment(morning.day, haul, &mut shift.rng);
+            // Reserve real resources only when a job is created. If a limited physical
+            // parcel/crate cannot be placed, fill the slot with another eligible kind.
+            let mut substitutes = match morning.day {
+                1 => vec![WorkKind::Tune, WorkKind::Sort],
+                2 => vec![
+                    WorkKind::Deliver,
+                    WorkKind::Haul,
+                    WorkKind::Generator,
+                    WorkKind::Sort,
+                    WorkKind::Tune,
+                    WorkKind::Observe,
+                ],
+                3..=6 => vec![
+                    WorkKind::Deliver,
+                    WorkKind::Haul,
+                    WorkKind::Generator,
+                    WorkKind::Sort,
+                    WorkKind::Tune,
+                    WorkKind::Research,
+                    WorkKind::Mix,
+                ],
+                _ => Vec::new(),
+            };
+            substitutes.shuffle(&mut shift.rng);
+            for kind in substitutes {
+                if !candidates.contains(&kind) {
+                    candidates.push(kind);
+                }
+            }
+            for kind in candidates {
+                if jobs.len() >= desired {
+                    break;
+                }
                 jobs.extend(match kind {
                     WorkKind::Deliver => shift.plan_parcel(id, &mut shelves),
                     WorkKind::Haul => (crates.pop().zip(zones.pop())).map(|(from, to)| {
@@ -681,7 +719,7 @@ impl Shift {
         }
         // The points stay with the team, and nobody else has to make up for the missing ones.
         let points = self.workers[index].points();
-        let quota = day::quota(self.day);
+        let quota = self.workers[index].quota(self.day);
         if self.workers[index].rights.employee() {
             self.gone.0 += points;
             self.gone.1 += points.min(quota);
@@ -1969,9 +2007,10 @@ impl Shift {
     /// What somebody struck down takes along. Asked before [`Self::leave`].
     pub fn farewell(&self, id: u32) -> Option<Worklist> {
         let worker = self.workers.iter().find(|worker| worker.id == id)?;
-        let (points, quota) = (worker.points(), day::quota(self.day));
+        let (points, quota) = (worker.points(), worker.quota(self.day));
         let (extra, repairs) = (worker.extra, worker.repairs);
         Some(Worklist {
+            quota,
             notice: (worker.notice.0.wrapping_add(1), "You are out".into()),
             result: (worker.rights.employee())
                 .then(|| OwnResult::new(points, quota, extra, repairs, true, worker.funds)),
@@ -2130,7 +2169,7 @@ impl Shift {
 
     /// E at the raised screen: the first finished task counts from now on, once.
     fn confirm(&mut self, w: usize) {
-        let quota = day::quota(self.day);
+        let quota = self.workers[w].quota(self.day);
         let worker = &mut self.workers[w];
         let met = quota > 0 && worker.points() >= quota;
         let Some(job) = worker.jobs.iter_mut().find(|j| j.state == WorkState::Done) else {
@@ -2155,12 +2194,11 @@ impl Shift {
 
     pub fn quota(&self) -> u16 {
         self.gone.1
-            + day::quota(self.day)
-                * self
-                    .workers
-                    .iter()
-                    .filter(|worker| worker.rights.employee())
-                    .count() as u16
+            + self
+                .workers
+                .iter()
+                .map(|worker| worker.quota(self.day))
+                .sum::<u16>()
     }
 
     pub fn stance(&self, id: u32) -> Stance {
@@ -2192,8 +2230,8 @@ impl Shift {
             self.release(m);
         }
         let (mut late, mut missed) = (0, 0);
-        let quota = day::quota(self.day);
         for w in 0..self.workers.len() {
+            let quota = self.workers[w].quota(self.day);
             let id = self.workers[w].id;
             let in_time = (people.iter())
                 .any(|person| person.id == id && self.room_at(person.at) == room::BARRACKS);
@@ -2349,6 +2387,7 @@ impl Shift {
         let worker = &self.workers[w];
         let kind = |id: u16| self.thing(id).map(|thing| thing.kind);
         Some(Worklist {
+            quota: worker.quota(self.day),
             tasks: worker
                 .jobs
                 .iter()
@@ -2454,6 +2493,20 @@ impl Worker {
     /// Struck down or hit by the serum.
     fn lost(&self) -> bool {
         self.out || self.dead
+    }
+
+    /// Personal quota is fixed by the actual set of awarded jobs, not their completion.
+    /// Round 85% upward to a multiple of five; at most about 17.6% over quota is possible.
+    fn quota(&self, day: u8) -> u16 {
+        if !self.rights.employee() || !(2..=6).contains(&day) {
+            return 0;
+        }
+        let possible: u16 = self
+            .jobs
+            .iter()
+            .map(|job| u16::from(job.work.kind().points()))
+            .sum();
+        ((possible * 85 + 499) / 500 * 5).min(possible)
     }
 
     /// Confirmed ones.

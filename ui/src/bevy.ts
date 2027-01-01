@@ -143,6 +143,8 @@ weakMotor: number, };
 export type GamepadStopRumble = { gamepad: number, };
 export type GradientMapParams = { angle: number | string, stops: Array<GradientMapStop>, amount: number, };
 export type GradientMapStop = { color: string, position?: number, };
+export type GraphicsChange = { field: string, value: string, };
+export type GraphicsState = { resolution: string, fullscreen: boolean, vsync: boolean, msaa: number, shadows: number, dust: number, effects: boolean, shafts: boolean, fps: boolean, gesture_preview: boolean, culling: boolean, preset: string, saved: boolean, };
 export type GrayscaleParams = { amount: number, };
 export type HueRotateParams = { angle: number | string, };
 export type InvertParams = { amount: number, };
@@ -173,7 +175,7 @@ repeat: boolean, ctrlKey: boolean, shiftKey: boolean, altKey: boolean,
 metaKey: boolean, };
 export type LinearWipeParams = { angle: number | string, softness: number | string, };
 export type LobbyAction = { action: string, };
-export type LobbyView = { me: number, host: number | null, players: Array<number>, min: number, max: number, 
+export type LobbyView = { dev_spectator: boolean, me: number, host: number | null, players: Array<number>, min: number, max: number,
 /**
  * The server has a map ready for the match (enables Start).
  */
@@ -266,6 +268,7 @@ export type SepiaParams = { amount: number, };
 export type ShadowParams = { color: string, offsetX: number | string, offsetY: number | string, spread: number | string, };
 export type SoundState = { percent: number, };
 export type SoundVolume = { change: number, };
+export type SpectatorState = { active: boolean, open: boolean, pending: boolean, target: string, tasks: Array<TaskView>, };
 export type TaskView = { title: string, points: number, 
 /**
  * "assigned", "progress", "done" (not confirmed yet) or "confirmed".
@@ -284,7 +287,7 @@ export type WheelState = { open: boolean,
 /**
  * Of the signs on the outer ring first, then of the digits on the inner one.
  */
-labels: Array<string>, signs: number, x: number, y: number, pick: number, shown: string, };
+labels: Array<string>, signs: number, x: number, y: number, pick: number, shown: string, preview_enabled: boolean, };
 export type WindowSize = { width: number, height: number, };
 export type WorkState = { hint: string, 
 /**
@@ -336,6 +339,7 @@ number: string, noted: string, };
 export interface ReactMessages {
   "gamepad.rumble": GamepadRumble;
   "gamepad.stopRumble": GamepadStopRumble;
+  "graphics.change": GraphicsChange;
   "lobby.action": LobbyAction;
   "network.connect": ConnectToServer;
   "sound.volume": SoundVolume;
@@ -353,6 +357,7 @@ export interface ReactEvents {
   gamepadConnected: GamepadConnected;
   gamepadDisconnected: GamepadDisconnected;
   gamepadInput: GamepadInputEvent;
+  "graphics.state": GraphicsState;
   keyDown: KeyDown;
   keyUp: KeyUp;
   "lobby.state": LobbyView;
@@ -361,6 +366,7 @@ export interface ReactEvents {
   resize: Resize;
   "scene.view": SceneView;
   "sound.state": SoundState;
+  "spectator.state": SpectatorState;
   "wheel.state": WheelState;
   "work.state": WorkState;
 }
@@ -609,6 +615,9 @@ export const bevy = {
     getAll(): Promise<Array<GamepadConnectedData>> { return request("gamepad.getAll", null); },
     rumble(value: GamepadRumble): void { emit("gamepad.rumble", value); },
     stopRumble(value: GamepadStopRumble): void { emit("gamepad.stopRumble", value); },
+  },
+  graphics: {
+    change(value: GraphicsChange): void { emit("graphics.change", value); },
   },
   lobby: {
     action(value: LobbyAction): void { emit("lobby.action", value); },

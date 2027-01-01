@@ -852,7 +852,10 @@ fn doppelganger_has_no_tasks_points_quota_or_late_fine() {
     for count in [4, 8] {
         let employees: Vec<_> = (1..count).collect();
         let mut shift = on_day(4, &employees, Some(count));
-        let quota = 55 * (count as u16 - 1);
+        let quota = employees
+            .iter()
+            .map(|&id| shift.worklist(id).unwrap().quota)
+            .sum::<u16>();
         assert_eq!(shift.quota(), quota);
         assert_eq!(shift.points(), 0);
         assert!(shift.worklist(count).unwrap().tasks.is_empty());
@@ -1271,7 +1274,11 @@ fn refuelling_goes_on_whatever_is_pressed() {
 #[test]
 fn the_day_ends_with_the_confirmed_points() {
     let mut play = Play::new(&[1, 2, 3]);
-    assert_eq!(play.shift.quota(), 165);
+    let quota = play.shift.quota();
+    assert_eq!(
+        quota,
+        [1, 2, 3].iter().map(|&id| play.view(id).quota).sum::<u16>()
+    );
     use WorkKind::*;
     // 65 by the quota and two more tasks after it.
     play.complete(1, &[Haul, Generator, Research, Deliver, Sort]);
@@ -1282,20 +1289,20 @@ fn the_day_ends_with_the_confirmed_points() {
     play.complete(2, &[Haul, Generator, Research]);
     play.confirm(2);
     let second = play.view(2).points();
-    assert!(second < day::quota(4));
+    assert!(second < play.view(2).quota);
     let home = barracks(&play.shift);
     let hall = Vec3::new(-50.0, 0.0, -50.0);
     play.press(Play::away(3, Acts::SCREEN));
     let people = [standing(1, home), standing(2, home), standing(3, hall)];
     let team = play.shift.end(&people);
     let points = 90 + second;
-    assert_eq!((team.quota, team.points, team.late), (165, points, 1));
-    assert_eq!(team.short, 165 - points);
+    assert_eq!((team.quota, team.points, team.late), (quota, points, 1));
+    assert_eq!(team.short, quota - points);
     assert_eq!(team.fine, team.short + LATE_FINE);
     let own = [1, 2, 3].map(|id| play.view(id).result.unwrap());
     assert!(own[0].met && own[0].in_time && own[0].points == 90);
-    // One fund for every task after the 55th point, however the order turned out.
-    assert!((6..=7).contains(&own[0].funds), "{:?}", own[0]);
+    // A bonus plus any task confirmed after the actual personal quota was reached.
+    assert!((5..=6).contains(&own[0].funds), "{:?}", own[0]);
     assert!(!own[1].met && own[1].in_time && own[1].funds == 0);
     assert!(!own[2].met && !own[2].in_time && own[2].points == 0);
     // Nothing moves any more.
@@ -1319,14 +1326,20 @@ fn whoever_leaves_does_the_team_no_harm() {
     for _ in 0..5 {
         play.confirm(2);
     }
-    // 20 of 55: the other 35 are nobody's duty any more.
+    let (q2, q3) = (play.view(2).quota, play.view(3).quota);
+    // The points already earned stay with the team; the unearned quota leaves.
     play.shift.leave(1, Vec3::ZERO);
-    assert_eq!((play.shift.points(), play.shift.quota()), (110, 130));
-    // More than the own quota stays with the team.
+    assert_eq!(
+        (play.shift.points(), play.shift.quota()),
+        (110, 20 + q2 + q3)
+    );
     play.shift.leave(2, Vec3::ZERO);
-    assert_eq!((play.shift.points(), play.shift.quota()), (110, 130));
+    assert_eq!(
+        (play.shift.points(), play.shift.quota()),
+        (110, 20 + q2 + q3)
+    );
     play.shift.leave(3, Vec3::ZERO);
-    assert_eq!((play.shift.points(), play.shift.quota()), (110, 20 + 55));
+    assert_eq!((play.shift.points(), play.shift.quota()), (110, 20 + q2));
     let team = play.shift.end(&[]);
     assert_eq!((team.short, team.late, team.fine), (0, 0, 0));
 }
@@ -1482,6 +1495,12 @@ fn a_thousand_draws_give_enough_points() {
             for id in employees {
                 let tasks = shift.worklist(id).unwrap().tasks;
                 let points: u16 = tasks.iter().map(|t| u16::from(t.kind.points())).sum();
+                let quota = shift.worklist(id).unwrap().quota;
+                assert!(
+                    (3..=5).contains(&tasks.len()),
+                    "day {day}, seed {seed}: {tasks:?}"
+                );
+                assert!(quota <= points && u32::from(quota) * 100 >= u32::from(points) * 85);
                 assert!(
                     points >= day::quota(day),
                     "day {day}, seed {seed}: {tasks:?}"

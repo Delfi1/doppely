@@ -17,7 +17,7 @@
 
 use std::f32::consts::PI;
 
-use avian3d::prelude::Rotation;
+use avian3d::prelude::{Position, Rotation};
 
 use bevy::animation::graph::{AnimationGraph, AnimationGraphHandle, AnimationNodeIndex};
 use bevy::animation::{AnimatedBy, AnimationPlayer, AnimationTargetId};
@@ -98,6 +98,7 @@ struct Rig {
     joints: Vec<usize>,
     binds: Handle<SkinnedMeshInverseBindposes>,
     mesh: Handle<Mesh>,
+    preview_material: Handle<StandardMaterial>,
     material: Handle<StandardMaterial>,
     graph: Handle<AnimationGraph>,
     clips: [AnimationNodeIndex; 3],
@@ -308,6 +309,10 @@ fn rig(
         bones.push(first);
     }
     let torn = tears(&mesh);
+    // The local preview shows the entire mesh, so there are no open cut surfaces.
+    // Its camera does not use the lighting of the map.
+    let mut preview_paint = standard_material_from_gltf_material(paint);
+    preview_paint.unlit = true;
     let mut graph = AnimationGraph::new();
     let mut clips = [AnimationNodeIndex::default(); 3];
     let mut falls = [AnimationNodeIndex::default(); 2];
@@ -335,6 +340,7 @@ fn rig(
         joints,
         binds: binds.add(SkinnedMeshInverseBindposes::from(poses)),
         mesh: meshes.add(mesh),
+        preview_material: materials.add(preview_paint),
         material: materials.add(standard_material_from_gltf_material(paint)),
         graph: graphs.add(graph),
         clips,
@@ -540,7 +546,8 @@ fn tear(
     for (model, mut figure) in &mut figures {
         let torn = (avatars.get(figure.avatar))
             .and_then(|avatar| stances.get(avatar.of))
-            .is_ok_and(|stance| stance.torn);
+            .is_ok_and(|stance| stance.torn)
+            && avatars.get(figure.avatar).is_ok_and(|a| !a.gesture_preview);
         if !torn || figure.torn {
             continue;
         }
@@ -678,7 +685,7 @@ struct Showing {
 
 impl Employee {
     /// Puts the model into `avatar`; `false` without one.
-    pub fn dress(&self, avatar: Entity, commands: &mut Commands) -> bool {
+    pub fn dress(&self, avatar: Entity, gesture_preview: bool, commands: &mut Commands) -> bool {
         let Some(rig) = &self.rig else {
             return false;
         };
@@ -705,7 +712,16 @@ impl Employee {
         }
         commands.entity(model).with_child((
             Mesh3d(rig.mesh.clone()),
-            MeshMaterial3d(rig.material.clone()),
+            MeshMaterial3d(if gesture_preview {
+                rig.preview_material.clone()
+            } else {
+                rig.material.clone()
+            }),
+            if gesture_preview {
+                bevy::camera::visibility::RenderLayers::layer(super::mid::LAYER)
+            } else {
+                bevy::camera::visibility::RenderLayers::default()
+            },
             SkinnedMesh {
                 inverse_bindposes: rig.binds.clone(),
                 joints: rig.joints.iter().map(|&joint| bones[joint]).collect(),
@@ -778,7 +794,12 @@ fn stride(
     time: Res<Time>,
     employee: Res<Employee>,
     avatars: Query<(&Transform, &Avatar)>,
-    bodies: Query<(&Stance, Option<&Hands>)>,
+    bodies: Query<(
+        &Stance,
+        Option<&Hands>,
+        Option<&Position>,
+        Option<&Rotation>,
+    )>,
     mut figures: Query<(&mut Figure, &mut AnimationPlayer, &Children)>,
     mut boxes: Query<&mut Aabb, With<SkinnedMesh>>,
 ) {
@@ -810,8 +831,15 @@ fn stride(
                 clip.set_weight(1.0 - standing).set_seek_time(age);
             }
         }
+        // For the preview, the camera-space doll stands on screen while the actual
+        // employee walks; use the body's movement and yaw for the walking clip.
+        let network_body = bodies.get(avatar.of).ok();
         let now = if avatar.fall.is_some() {
             figure.last.unwrap_or(place.translation)
+        } else if avatar.gesture_preview {
+            network_body
+                .and_then(|(_, _, at, _)| at)
+                .map_or(place.translation, |at| at.0)
         } else {
             place.translation
         };
@@ -824,7 +852,16 @@ fn stride(
         let speed = figure.velocity.length();
         let (weights, cycle) = gait(speed);
 
-        let way = (place.rotation * Quat::from_rotation_y(PI)).inverse() * figure.velocity;
+        let facing = if avatar.gesture_preview {
+            network_body
+                .and_then(|(_, _, _, look)| look)
+                .map_or(place.rotation, |look| {
+                    Quat::from_rotation_y(character::look_angles(look.0).0)
+                })
+        } else {
+            place.rotation
+        };
+        let way = (facing * Quat::from_rotation_y(PI)).inverse() * figure.velocity;
         let mut turn = 0.0;
         if speed > 0.3 {
             (turn, figure.step) = legs(way, figure.step);
@@ -837,7 +874,7 @@ fn stride(
             figure.phase,
             (figure.phase + RUN_LAG).fract(),
         ];
-        if let Ok((stance, hands)) = bodies.get(avatar.of) {
+        if let Some((stance, hands, _, _)) = network_body {
             let full = hands.is_some_and(|hands| hands.0.is_some());
             act(&mut figure, rig, stance, full, speed, dt);
         }
@@ -1008,9 +1045,9 @@ fn signal(kind: GestureKind, t: f32, pitch: f32, way: f32, alone: bool) -> Signa
         }
         ThumbDown => {
             let b = beats(t, duration, 2.0);
-            pose.wrist = v(0.5, 0.3 - 0.09 * b, -0.2);
-            pose.elbow = v(0.6, 0.3, 1.0);
-            pose.along = v(0.45, -0.2, -0.85);
+            pose.wrist = v(0.27, 0.32 - 0.07 * b, -0.37);
+            pose.elbow = v(0.30, -0.25, 0.85);
+            pose.along = v(0.10, -0.12, -1.0);
             pose.palm = Vec3::X;
             pose.thumb = 1.0;
         }
@@ -1285,14 +1322,35 @@ impl Bones<'_> {
     }
 
     /// Fingers of the hand to `along`, its palm to `palm`.
-    fn orient(&mut self, arm: [usize; 3], along: Vec3, palm: Vec3, weight: f32) {
+    fn orient(
+        &mut self,
+        arm: [usize; 3],
+        along: Vec3,
+        palm: Vec3,
+        weight: f32,
+        distribute_roll: bool,
+    ) {
         let elbow = self.place(arm[1]);
         let along = along.normalize_or(Vec3::NEG_Y);
         let Some(back) = (-palm).reject_from_normalized(along).try_normalize() else {
             return;
         };
         let wanted = Quat::from_mat3(&Mat3::from_cols(along.cross(back), along, back));
-        let local = (elbow.rotation.inverse() * wanted).normalize();
+        let mut local = (elbow.rotation.inverse() * wanted).normalize();
+        if distribute_roll {
+            // The inverted thumb pose is forearm pronation, not a 180-degree wrist bend.
+            // Swing/twist decomposition about the forearm's local elbow-to-wrist axis:
+            // turning that bone keeps both joint centres fixed and shares the roll across the skin.
+            let axis = self.at[arm[2]].translation.normalize_or(Vec3::Y);
+            let relative = (local * self.rig.bones[arm[2]].at.rotation.inverse()).normalize();
+            let projected = axis * Vec3::new(relative.x, relative.y, relative.z).dot(axis);
+            let twist = Quat::from_xyzw(projected.x, projected.y, projected.z, relative.w);
+            if twist.length_squared() > 0.00001 {
+                let twist = Quat::IDENTITY.slerp(twist.normalize(), 0.82 * weight);
+                self.at[arm[1]].rotation = (self.at[arm[1]].rotation * twist).normalize();
+                local = (self.place(arm[1]).rotation.inverse() * wanted).normalize();
+            }
+        }
         let hand = &mut self.at[arm[2]].rotation;
         *hand = hand.slerp(local, weight);
     }
@@ -1306,7 +1364,18 @@ impl Bones<'_> {
         *now = now.slerp(out, weight);
     }
 
-    fn bend(&mut self, fingers: [usize; 3], curl: [f32; 3], weight: f32) {
+    /// A pointing hand folds the thumb diagonally into the palm, not straight down
+    /// on the finger hinge. Rotate its true rest axis toward the curled finger.
+    fn tuck_point_thumb(&mut self, thumb: usize, side: f32, weight: f32) {
+        let rest = self.rig.bones[thumb].at.rotation;
+        let axis = rest * Vec3::Y;
+        let tucked = Vec3::new(-side * 0.015, 0.070, -0.035).normalize();
+        let wanted = Quat::from_rotation_arc(axis, tucked) * rest;
+        let now = &mut self.at[thumb].rotation;
+        *now = now.slerp(wanted, weight);
+    }
+
+    fn bend<const N: usize>(&mut self, fingers: [usize; N], curl: [f32; N], weight: f32) {
         for (bone, curl) in fingers.into_iter().zip(curl) {
             let bent = Quat::from_rotation_x(-curl) * self.rig.bones[bone].at.rotation;
             let now = &mut self.at[bone].rotation;
@@ -1382,6 +1451,7 @@ fn wear(
     employee: Res<Employee>,
     avatars: Query<&Avatar>,
     suits: Query<&Suit>,
+    lobby: Query<&LobbyInfo>,
     mut figures: Query<&mut Figure>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -1394,7 +1464,14 @@ fn wear(
         if figure.worn {
             continue;
         }
-        let Ok(suit) = (avatars.get(figure.avatar)).and_then(|avatar| suits.get(avatar.of)) else {
+        let Ok(avatar) = avatars.get(figure.avatar) else {
+            continue;
+        };
+        if avatar.gesture_preview {
+            figure.worn = true;
+            continue;
+        }
+        let Ok(suit) = suits.get(avatar.of) else {
             continue;
         };
         figure.worn = true;
@@ -1416,10 +1493,13 @@ fn wear(
         });
         let back = Transform::from_translation(PLATE_AT).with_rotation(Quat::from_rotation_y(PI));
         fix(rig.parts.chest, back, &rig.plate, number);
-        let paint = &rig.paints[usize::from(suit.colour) % rig.paints.len()];
-        for (i, side) in [1.0, -1.0].into_iter().enumerate() {
-            let at = Transform::from_translation(BAND_AT * Vec3::new(side, 1.0, 1.0));
-            fix(rig.parts.arms[i][0], at, &rig.band, paint.clone());
+        // Colour bands are useful only on explicitly development/test servers.
+        if lobby.iter().any(|info| info.dev_spectator) {
+            let paint = &rig.paints[usize::from(suit.colour) % rig.paints.len()];
+            for (i, side) in [1.0, -1.0].into_iter().enumerate() {
+                let at = Transform::from_translation(BAND_AT * Vec3::new(side, 1.0, 1.0));
+                fix(rig.parts.arms[i][0], at, &rig.band, paint.clone());
+            }
         }
     }
 }
@@ -1459,6 +1539,7 @@ pub fn pose(
         bones.turn(parts.chest, Quat::from_rotation_y(-0.4 * turn));
 
         let (_, pitch) = character::look_angles(rotation.0);
+
         let nod = Quat::from_rotation_x(-pitch.clamp(-NOD, NOD));
         for (bone, part) in [(parts.neck, 0.4), (parts.head, 1.0)] {
             // Both stand straight in the rest pose.
@@ -1550,10 +1631,19 @@ pub fn pose(
             if let Some((signal, wrist, weight)) = shown[i] {
                 let turned = |way: Vec3| sway.rotation * (model_place().rotation * way);
                 bones.reach_by(arm, sway * wrist, turned(signal.elbow), weight);
-                bones.orient(arm, turned(signal.along), turned(signal.palm), weight);
-                bones.bend(parts.fingers[i], signal.curl, weight);
-                let (thumb, out) = (parts.fingers[i][2], weight * signal.thumb);
-                bones.stick_out(thumb, thumb_side(i), thumb_out(i), out);
+                let kind = figure.showing.as_ref().map(|shown| shown.what.kind);
+                let roll = kind == Some(GestureKind::ThumbDown);
+                bones.orient(arm, turned(signal.along), turned(signal.palm), weight, roll);
+                let [index, other, thumb] = parts.fingers[i];
+                if kind == Some(GestureKind::Point) {
+                    // Keep the index open and curl the other finger as before.
+                    // Thumb has its own angled joint; bending it like a finger kinks the glove.
+                    bones.bend([index, other], [signal.curl[0], signal.curl[1]], weight);
+                    bones.tuck_point_thumb(thumb, thumb_side(i), weight);
+                } else {
+                    bones.bend(parts.fingers[i], signal.curl, weight);
+                    bones.stick_out(thumb, thumb_side(i), thumb_out(i), weight * signal.thumb);
+                }
             }
         }
         for (&bone, at) in figure.bones.iter().zip(&bones.at).skip(1) {
@@ -1916,6 +2006,97 @@ mod tests {
         }
     }
 
+    #[test]
+    fn point_thumb_folds_into_the_palm_on_either_hand() {
+        let mut scene = Scene::new(true);
+        for (i, held) in [None, Some(ItemKind::Vial(doppely::work::Sign::Red))]
+            .into_iter()
+            .enumerate()
+        {
+            let arm = if held.is_some() { 0 } else { 1 };
+            let side = if arm == 0 { "L" } else { "R" };
+            for (n, pitch) in [-0.8, 0.0, 0.8].into_iter().enumerate() {
+                let mut body = scene.app.world_mut().entity_mut(scene.body);
+                body.get_mut::<Hands>().unwrap().0 = held;
+                body.get_mut::<Rotation>().unwrap().0 = character::look_rotation(0.0, pitch);
+                body.insert(Gesture {
+                    kind: GestureKind::Point,
+                    begun: (i * 3 + n + 1) as u32,
+                });
+                scene.go(Vec3::ZERO, 50);
+                let hand = scene.bone(&format!("hand.{side}"));
+                let thumb = scene.bone(&format!("thumb.{side}"));
+                let axis = hand.rotation.inverse() * thumb.rotation * Vec3::Y;
+                assert!(
+                    axis.y > 0.8 && axis.z < -0.35 && axis.x * thumb_side(arm) < -0.10,
+                    "thumb points outside palm ({side}, {pitch}): {axis}"
+                );
+                let world = scene.app.world();
+                let rig = world.resource::<Employee>().rig.as_ref().unwrap();
+                let [index, other, t] = rig.parts.fingers[arm];
+                let relative = hand.rotation.inverse() * thumb.rotation;
+                assert!(relative.angle_between(rig.bones[t].at.rotation) < 0.85);
+                let (index_name, index_rest) =
+                    (rig.bones[index].name.clone(), rig.bones[index].at.rotation);
+                let (other_name, other_rest) =
+                    (rig.bones[other].name.clone(), rig.bones[other].at.rotation);
+                let straight = hand.rotation.inverse() * scene.bone(&index_name).rotation;
+                let bent = hand.rotation.inverse() * scene.bone(&other_name).rotation;
+                assert!(straight.angle_between(index_rest) < 0.3);
+                assert!(bent.angle_between(other_rest) > 1.4);
+                scene
+                    .app
+                    .world_mut()
+                    .entity_mut(scene.body)
+                    .remove::<Gesture>();
+                scene.go(Vec3::ZERO, 40);
+            }
+        }
+    }
+
+    #[test]
+    fn inverted_thumb_roll_is_shared_with_the_forearm() {
+        let mut scene = Scene::new(true);
+        for (i, held) in [None, Some(ItemKind::Vial(doppely::work::Sign::Red))]
+            .into_iter()
+            .enumerate()
+        {
+            let mut body = scene.app.world_mut().entity_mut(scene.body);
+            body.get_mut::<Hands>().unwrap().0 = held;
+            body.insert(Gesture {
+                kind: GestureKind::ThumbDown,
+                begun: i as u32 + 10,
+            });
+            scene.go(Vec3::ZERO, 50);
+            let side = if held.is_some() { "L" } else { "R" };
+            let hand = scene.bone(&format!("hand.{side}"));
+            let fore = scene.bone(&format!("forearm.{side}"));
+            let rest = scene
+                .app
+                .world()
+                .resource::<Employee>()
+                .rig
+                .as_ref()
+                .unwrap()
+                .bones
+                .iter()
+                .find(|b| b.name == format!("hand.{side}"))
+                .unwrap()
+                .at
+                .rotation;
+            let bend = (fore.rotation.inverse() * hand.rotation).angle_between(rest);
+            assert!(bend < 1.65, "wrist {side} excessively rotated: {bend}");
+            let down = hand.rotation * thumb_out(if held.is_some() { 0 } else { 1 });
+            assert!(down.y < -0.5, "thumb {side} not pointing down: {down}");
+            scene
+                .app
+                .world_mut()
+                .entity_mut(scene.body)
+                .remove::<Gesture>();
+            scene.go(Vec3::ZERO, 40);
+        }
+    }
+
     /// The numbers are counted on the fingers of the model itself: one hand up to three, both
     /// hands four and five, and a single free hand one share after the other.
     #[test]
@@ -1998,14 +2179,124 @@ mod tests {
                 }
             })
             .collect();
-        // The body, the plate and two bands.
-        assert_eq!(places.len(), 4);
+        // In ordinary play only the body and serial plate, no colour bands.
+        assert_eq!(places.len(), 2);
         let at = world.get::<Position>(scene.body).unwrap().0;
         // The body looks along -Z: its back is at +Z, at the height of the chest.
         assert!(
             (places.iter()).any(|p| p.z - at.z > 0.05 && (p.x - at.x).abs() < 0.05 && p.y > 1.2),
             "{places:?}"
         );
+    }
+
+    #[test]
+    fn own_gesture_gets_a_complete_foreground_model_only_while_active() {
+        let mut scene = Scene::new(true);
+        let mut local = play::Play::default();
+        local.view = play::View::Body;
+        local.captured = true;
+        scene.app.world_mut().insert_resource(local);
+        let own = scene
+            .app
+            .world_mut()
+            .spawn((
+                Character,
+                Predicted,
+                Position(Vec3::Y * character::CENTER_HEIGHT),
+                Rotation::default(),
+                Hands::default(),
+                Stance::default(),
+                Gesture {
+                    kind: GestureKind::ThumbUp,
+                    begun: 5,
+                },
+            ))
+            .id();
+        scene.go(Vec3::ZERO, 30);
+        let world = scene.app.world_mut();
+        let (preview, at) = world
+            .query::<(Entity, &Avatar, &Transform)>()
+            .iter(world)
+            .find_map(|(id, a, at)| (a.of == own && a.gesture_preview).then_some((id, *at)))
+            .expect("local preview");
+        assert!(at.translation.x < 0.0 && at.translation.y > 0.0 && at.translation.z < -1.0);
+        assert!(at.scale.x < 0.5 && (at.rotation * Vec3::NEG_Z).z > 0.8);
+        let full_mesh = world
+            .resource::<Employee>()
+            .rig
+            .as_ref()
+            .unwrap()
+            .mesh
+            .clone();
+        let model = world
+            .query::<(Entity, &Figure)>()
+            .iter(world)
+            .find_map(|(id, f)| (f.avatar == preview).then_some(id))
+            .unwrap();
+        let children = world.get::<Children>(model).unwrap();
+        let layer = bevy::camera::visibility::RenderLayers::layer(super::super::mid::LAYER);
+        assert!(children.iter().any(|id| {
+            world.get::<Mesh3d>(id).is_some_and(|m| m.0 == full_mesh)
+                && world.get::<bevy::camera::visibility::RenderLayers>(id) == Some(&layer)
+                && world.get::<SkinnedMesh>(id).is_some()
+        }));
+        // Turning the setting off despawns the local doll even mid-gesture.
+        let mut settings = super::super::graphics::GraphicsSettings::default();
+        settings.gesture_preview = false;
+        world.insert_resource(settings);
+        scene.go(Vec3::ZERO, 3);
+        let world = scene.app.world_mut();
+        assert!(!world.query::<&Avatar>().iter(world).any(|a| a.of == own));
+        world
+            .resource_mut::<super::super::graphics::GraphicsSettings>()
+            .gesture_preview = true;
+        scene.go(Vec3::ZERO, 3);
+        let world = scene.app.world_mut();
+        assert!(
+            world
+                .query::<&Avatar>()
+                .iter(world)
+                .any(|a| a.of == own && a.gesture_preview)
+        );
+        // A pause or a free camera must not reveal a floating preview.
+        world.resource_mut::<play::Play>().captured = false;
+        scene.go(Vec3::ZERO, 3);
+        let world = scene.app.world_mut();
+        assert!(!world.query::<&Avatar>().iter(world).any(|a| a.of == own));
+        world.resource_mut::<play::Play>().captured = true;
+        scene.go(Vec3::ZERO, 3);
+        let world = scene.app.world_mut();
+        assert!(
+            world
+                .query::<&Avatar>()
+                .iter(world)
+                .any(|a| a.of == own && a.gesture_preview)
+        );
+        world.resource_mut::<play::Play>().view = play::View::Spectator;
+        scene.go(Vec3::ZERO, 3);
+        let world = scene.app.world_mut();
+        assert!(!world.query::<&Avatar>().iter(world).any(|a| a.of == own));
+        world.resource_mut::<play::Play>().view = play::View::Body;
+        world.entity_mut(own).remove::<Gesture>();
+        scene.go(Vec3::ZERO, 3);
+        let world = scene.app.world_mut();
+        assert!(!world.query::<&Avatar>().iter(world).any(|a| a.of == own));
+    }
+
+    #[test]
+    fn dev_server_can_show_colour_bands() {
+        let mut scene = Scene::new(true);
+        scene.app.world_mut().spawn(LobbyInfo {
+            dev_spectator: true,
+            ..default()
+        });
+        scene.app.world_mut().entity_mut(scene.body).insert(Suit {
+            serial: "#2345ABC".into(),
+            colour: 3,
+        });
+        scene.go(Vec3::ZERO, 10);
+        let world = scene.app.world_mut();
+        assert_eq!(world.query::<&Mesh3d>().iter(world).count(), 4);
     }
 
     #[test]

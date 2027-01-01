@@ -86,6 +86,19 @@ fn process_cli(
     mut commands: Commands,
     mut leaving: Local<Option<u8>>,
     mut app_exit: MessageWriter<AppExit>,
+    session: Res<lobby::Session>,
+    work: Res<work::Work>,
+    timeline: Res<LocalTimeline>,
+    bodies: Query<
+        (
+            Entity,
+            &characters::Owner,
+            &ControlledBy,
+            &doppely::work::Hands,
+            &doppely::day::Stance,
+        ),
+        With<doppely::character::Character>,
+    >,
 ) {
     if let Some(left) = &mut *leaving {
         // The goodbye goes out at the end of an update.
@@ -124,6 +137,26 @@ fn process_cli(
                 match command["day ".len()..].trim().parse() {
                     Ok(day @ 1..=doppely::day::DAYS) => console.day = Some(day),
                     _ => println!("DEV day: expected a number from 1 to 7"),
+                }
+            }
+            // Local QA only: inspect the host's actual replicated gesture without the wheel.
+            command
+                if command.starts_with("gesture ")
+                    && console.dev
+                    && server_bind() == "127.0.0.1" =>
+            {
+                let kind =
+                    doppely::gesture::GestureKind::from_code(command["gesture ".len()..].trim());
+                let target = bodies.iter().find(|(_, owner, by, hands, stance)| {
+                    session.spectator_host(true, by.owner) == Some(owner.0)
+                        && doppely::gesture::may_gesture(**hands, **stance)
+                        && !work.refuelling(owner.0)
+                });
+                if let (Some(kind), Some((entity, ..))) = (kind, target) {
+                    gesture::show(&mut commands, entity, kind, timeline.tick().0);
+                    println!("DEV gesture: {}", kind.name());
+                } else {
+                    println!("DEV gesture refused");
                 }
             }
             "" => {}

@@ -266,7 +266,7 @@ fn wall_covers(w: Wall, eye: Vec3, b: Bounds) -> bool {
 
 #[derive(Default)]
 struct State {
-    key: Option<u32>,
+    key: Option<(u32, doppely::map::wire::MapDigest)>,
     map: Map,
     cell: Option<IVec3>,
     known: HashSet<Entity>,
@@ -277,9 +277,6 @@ struct State {
 pub struct PortalPlugin;
 impl Plugin for PortalPlugin {
     fn build(&self, app: &mut App) {
-        if !doppely::perf::enabled() || !std::env::args_os().any(|a| a == "--perf-portal") {
-            return;
-        }
         app.add_systems(
             PostUpdate,
             cull.after(TransformSystems::Propagate)
@@ -289,6 +286,7 @@ impl Plugin for PortalPlugin {
 }
 fn cull(
     source: Res<SceneSource>,
+    settings: Res<super::graphics::GraphicsSettings>,
     time: Res<Time<Real>>,
     cameras: Query<&GlobalTransform, With<WorldCamera>>,
     meshes: Query<
@@ -306,7 +304,23 @@ fn cull(
     mut state: Local<State>,
     mut commands: Commands,
 ) {
-    let key = source.key.map(|x| x.0);
+    if !settings.culling {
+        for (entity, original) in state.hidden.drain() {
+            if meshes.contains(entity) {
+                if let Some(layer) = original {
+                    commands.entity(entity).insert(layer);
+                } else {
+                    commands.entity(entity).remove::<RenderLayers>();
+                }
+            }
+        }
+        state.key = None;
+        state.cell = None;
+        state.known.clear();
+        state.visible.clear();
+        return;
+    }
+    let key = source.key;
     let changed = key != state.key;
     if changed {
         state.key = key;
@@ -334,6 +348,7 @@ fn cull(
         state.known.clear();
         state.hidden.retain(|e, _| meshes.contains(*e));
     }
+    state.hidden.retain(|e, _| meshes.contains(*e));
     let default = RenderLayers::layer(0);
     for (entity, global, aabb, layers, parent, tagged) in &meshes {
         if !cell_changed
@@ -382,7 +397,7 @@ fn cull(
             }
         }
     }
-    if time.elapsed_secs_f64() - state.last_report >= 10.0 {
+    if doppely::perf::enabled() && time.elapsed_secs_f64() - state.last_report >= 10.0 {
         state.last_report = time.elapsed_secs_f64();
         println!(
             "PORTAL sectors={} visible={} culled={}",
