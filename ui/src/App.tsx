@@ -1,5 +1,5 @@
 import { Graphics } from "./Graphics";
-import { Mid, DebugMid } from "./Mid";
+import { Mid, DebugMid, initialTraining, trainingPending, type TrainingProgress } from "./Mid";
 import { useEffect, useState } from "react";
 import { BevyStyle } from "bevy-react/jsx";
 import { emit, on, type DayState, type LobbyView, type WheelState, type WorkState, type SpectatorState } from "./bevy";
@@ -222,9 +222,9 @@ function Sound() {
   );
 }
 
-type LobbyProps = { state: LobbyView; view: string; mouse: string; work: WorkState | null; day: DayState | null; wheel: WheelState | null; spectator: SpectatorState | null; onGraphics: () => void };
+type LobbyProps = { state: LobbyView; view: string; mouse: string; work: WorkState | null; day: DayState | null; wheel: WheelState | null; spectator: SpectatorState | null; onGraphics: () => void; training:TrainingProgress; markRead:(dp:boolean,n:number)=>void };
 
-function Lobby({ state, view, mouse, work, day, wheel, spectator, onGraphics }: LobbyProps) {
+function Lobby({ state, view, mouse, work, day, wheel, spectator, onGraphics, training, markRead }: LobbyProps) {
   const host = state.me === state.host;
   const [balance, setBalance] = useState<number|null>(null);
   useEffect(()=>{
@@ -250,8 +250,10 @@ function Lobby({ state, view, mouse, work, day, wheel, spectator, onGraphics }: 
       <node style={coverStyle}>
         {spectator?.active && spectator.open ? <DebugMid inspection={spectator}/> : null}
         {!spectator?.active && work?.screen && day && !wheel?.open && (state.role==="Employee" || state.role==="Doppelganger") ?
-          <Mid work={work} day={day} balance={balance} power={powers[day.day]??""} doppelganger={state.role==="Doppelganger"}/> : null}
+          <Mid work={work} day={day} balance={balance} power={powers[day.day]??""} doppelganger={state.role==="Doppelganger"} training={training} markRead={markRead}/> : null}
         {!spectator?.active && work && !work.screen && day && state.role !== "Observer" ? <Work work={work} day={day} doppelganger={state.role === "Doppelganger"} /> : null}
+        {!spectator?.active && work && !work.screen && (state.role==="Employee"||state.role==="Doppelganger") && trainingPending(training,state.role==="Doppelganger")?
+          <node style={topStyle}><node style={hintStyle}><text style={noticeStyle}>INSTRUCTION REQUIRED / Open MID [TAB]</text></node></node>:null}
         {day ? <Countdown day={day} observer={state.role !== "Employee" || !!spectator?.active} /> : null}
         {day ? <Alarm day={day} work={state.role === "Employee" ? work : null} /> : null}
         {day && !spectator?.active && state.role === "Observer" && day.left < 0 ? (
@@ -322,6 +324,11 @@ function Lobby({ state, view, mouse, work, day, wheel, spectator, onGraphics }: 
 }
 
 export function App() {
+  const [training,setTraining]=useState<TrainingProgress>(initialTraining);
+  function markRead(dp:boolean,n:number){
+    const role=dp?"doppelganger":"employee";
+    setTraining(prev=>prev[role].includes(n)?prev:{...prev,[role]:[...prev[role],n]});
+  }
   const [graphicsOpen, setGraphicsOpen] = useState(false);
   const [address, setAddress] = useState("127.0.0.1");
   const [status, setStatus] = useState("Enter the server IP address");
@@ -362,7 +369,7 @@ export function App() {
   }, []);
 
   if (graphicsOpen) return <Graphics back={()=>setGraphicsOpen(false)} />;
-  if (lobby) return <Lobby state={lobby} view={view} mouse={mouse} work={work} day={day} wheel={wheel} spectator={spectator} onGraphics={()=>setGraphicsOpen(true)} />;
+  if (lobby) return <Lobby state={lobby} view={view} mouse={mouse} work={work} day={day} wheel={wheel} spectator={spectator} onGraphics={()=>setGraphicsOpen(true)} training={training} markRead={markRead} />;
 
   return (
     <node style={appStyle}>

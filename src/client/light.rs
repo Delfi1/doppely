@@ -269,25 +269,33 @@ fn hang(
         // The models look along +Z and stand on the middle of their base.
         let turn = Quat::from_rotation_y(f32::atan2(looks.x, looks.z));
         let place = Transform::from_translation(at).with_rotation(turn);
-        let root = commands
-            .spawn((place, Visibility::default(), tag, DecorOnly))
-            .id();
+        let root = commands.spawn((place, Visibility::default(), tag)).id();
+        // Coats remain present in Potato, with their original lightweight model.
+        if thing.0 != "wal_coats" {
+            commands.entity(root).insert(DecorOnly);
+        }
         if thing.0 == "cei_fan" {
             commands.entity(root).insert(Fan);
         }
-        for piece in models.get(thing.0).unwrap_or_default() {
+        let Some(pieces) = models.visual_pieces(thing.0) else {
+            continue;
+        };
+        for (piece, detail) in pieces {
             let material = match (piece.paint.as_str(), thing.0) {
                 ("tint", "pip_alarm") => red.clone(),
                 ("lamp", _) => lit.clone(),
                 ("screen", _) => screen.clone(),
                 _ => piece.material.clone(),
             };
-            commands.spawn((
+            let mut child = commands.spawn((
                 Mesh3d(piece.mesh.clone()),
                 MeshMaterial3d(material),
                 piece.at,
                 ChildOf(root),
             ));
+            if let Some(detail) = detail {
+                child.insert((detail, detail.visibility(false)));
+            }
         }
     }
     let shining = lamps(world);

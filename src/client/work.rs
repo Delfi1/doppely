@@ -8,9 +8,11 @@
 
 use std::collections::HashMap;
 
+use avian3d::prelude::Position;
 use bevy::asset::RenderAssetUsages;
-use bevy::image::ImageSampler;
+use bevy::image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor};
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+use doppely::character::{Character, EYE_HEIGHT, HEIGHT};
 use doppely::day::{self, Day, Phase, Stance};
 use doppely::map::DoorKind;
 use doppely::map::passage::WALL_THICKNESS_MM;
@@ -182,7 +184,14 @@ impl Plugin for WorkViewPlugin {
                     .run_if(models::settled)
                     .after(super::scene::sync_scene),
             )
-            .add_systems(Update, (tell_ui.after(receive), tell_day))
+            .add_systems(
+                Update,
+                (
+                    tell_ui.after(receive),
+                    tell_day,
+                    track_capsule_eyes.after(dress_desks),
+                ),
+            )
             .add_systems(
                 PostUpdate,
                 (
@@ -401,12 +410,19 @@ pub struct Props {
     labels: HashMap<String, (Handle<Mesh>, Handle<StandardMaterial>)>,
     /// Materials of models in the colours of the game.
     painted: HashMap<(AssetId<StandardMaterial>, [u8; 4]), Handle<StandardMaterial>>,
+    capsule_fluid: Option<Handle<StandardMaterial>>,
+    capsule_cloud_mesh: Option<Handle<Mesh>>,
+    capsule_silhouette: Option<Handle<StandardMaterial>>,
+    capsule_eye: Option<(Handle<Mesh>, Handle<StandardMaterial>)>,
 }
 
 /// How a piece of a model is worn.
 #[derive(Clone, Copy)]
 enum Wear {
     AsMade,
+    /// Intact capsule's dark liquid and unlit silhouette; broken glass stays ordinary.
+    CapsuleFluid,
+    CapsuleSilhouette,
     /// Its own texture in this colour.
     Tinted(Srgba),
     /// Shines in this colour.
@@ -470,18 +486,33 @@ impl Workshop<'_, '_> {
         at: Vec3,
         wear: impl Fn(&Piece) -> Option<Wear>,
     ) -> bool {
-        let Some(pieces) = name.and_then(|name| self.models.get(name)) else {
+        let Some(pieces) = name.and_then(|name| self.models.visual_pieces(name)) else {
             return false;
         };
         let place = Transform::from_translation(at)
             .with_rotation(Quat::from_rotation_y(std::f32::consts::PI));
-        for piece in pieces {
+        for (piece, detail) in pieces {
             let Some(wear) = wear(piece) else {
                 continue;
             };
             let mut at = piece.at;
             let material = match wear {
                 Wear::AsMade => piece.material.clone(),
+                Wear::CapsuleFluid => self
+                    .props
+                    .capsule_fluid
+                    .get_or_insert_with(|| {
+                        let mut material = capsule_fluid();
+                        material.base_color_texture =
+                            Some(self.images.add(capsule_cloud_texture()));
+                        self.materials.add(material)
+                    })
+                    .clone(),
+                Wear::CapsuleSilhouette => self
+                    .props
+                    .capsule_silhouette
+                    .get_or_insert_with(|| self.materials.add(capsule_silhouette()))
+                    .clone(),
                 Wear::Turned => {
                     at.rotate_local_z(std::f32::consts::PI);
                     piece.material.clone()
@@ -515,14 +546,68 @@ impl Workshop<'_, '_> {
                         .clone()
                 }
             };
-            self.commands.spawn((
-                Mesh3d(piece.mesh.clone()),
+            let mesh = if matches!(wear, Wear::CapsuleFluid) {
+                if self.props.capsule_cloud_mesh.is_none() {
+                    if let Some(mesh) = self.meshes.get(&piece.mesh).and_then(capsule_cloud_mesh) {
+                        self.props.capsule_cloud_mesh = Some(self.meshes.add(mesh));
+                    }
+                }
+                self.props
+                    .capsule_cloud_mesh
+                    .clone()
+                    .unwrap_or_else(|| piece.mesh.clone())
+            } else {
+                piece.mesh.clone()
+            };
+            let mut child = self.commands.spawn((
+                Mesh3d(mesh),
                 MeshMaterial3d(material),
                 place * at,
                 ChildOf(parent),
             ));
+            if let Some(detail) = detail {
+                child.insert((detail, detail.visibility(false)));
+            }
         }
         true
+    }
+
+    /// A pair of hollow eyes just above the dark head's surface; their parent goes away
+    /// with the intact capsule when the replicated desk changes to Broken.
+    fn capsule_eyes(&mut self, parent: Entity, middle: Vec3) {
+        let (mesh, paint) = self
+            .props
+            .capsule_eye
+            .get_or_insert_with(|| {
+                (
+                    self.meshes.add(Torus::new(0.012, 0.020)),
+                    self.materials.add(capsule_eye_material()),
+                )
+            })
+            .clone();
+        let base = middle + Vec3::new(0.0, 1.75, -0.169);
+        let eyes = self
+            .commands
+            .spawn((
+                CapsuleEyes {
+                    base,
+                    offset: Vec2::ZERO,
+                },
+                Transform::from_translation(base),
+                Visibility::Inherited,
+                ChildOf(parent),
+            ))
+            .id();
+        for x in [-0.043, 0.043] {
+            self.commands.spawn((
+                Mesh3d(mesh.clone()),
+                MeshMaterial3d(paint.clone()),
+                Transform::from_xyz(x, 0.0, 0.0)
+                    .with_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2))
+                    .with_scale(Vec3::new(0.95, 0.55, 1.55)),
+                ChildOf(eyes),
+            ));
+        }
     }
 
     /// A thing as it lies or is carried.
@@ -717,7 +802,14 @@ fn shown_by(piece: &Piece, shows: Shows) -> Option<Wear> {
         "whole_"
     };
     if piece.node.starts_with("whole_") || piece.node.starts_with("broken_") {
-        return piece.node.starts_with(half).then_some(Wear::AsMade);
+        return piece
+            .node
+            .starts_with(half)
+            .then_some(match piece.node.as_str() {
+                "whole_glass" => Wear::CapsuleFluid,
+                "whole_body" => Wear::CapsuleSilhouette,
+                _ => Wear::AsMade,
+            });
     }
     if piece.node == "hand" || piece.node == "mark" {
         return match shows {
@@ -1293,29 +1385,286 @@ fn mark_own(
 fn dress_desks(
     desks: Query<(Entity, Ref<Desk>, Has<Transform>)>,
     source: Res<SceneSource>,
+    settings: Option<Res<super::graphics::GraphicsSettings>>,
+    mut last_potato: Local<Option<bool>>,
     mut shop: Workshop,
 ) {
     let Some(world) = &source.world else {
         return;
     };
+    let potato = settings.as_ref().is_some_and(|s| s.potato);
+    let potato_changed = last_potato.replace(potato) != Some(potato);
     for (entity, desk, dressed) in &desks {
-        if dressed && !desk.is_changed() {
-            continue;
-        }
         let Some(station) = world.stations.get(desk.station as usize) else {
             continue;
         };
+        if !desk_needs_dress(
+            dressed,
+            desk.is_changed(),
+            station.kind,
+            desk.shows,
+            potato_changed,
+        ) {
+            continue;
+        }
         (shop.commands.entity(entity))
             .despawn_children()
             .insert((frame(station), Visibility::default()));
         let middle = Vec3::Z * (station.kind.size()[1] as f32 / -2000.0);
-        let look = |piece: &Piece| shown_by(piece, desk.shows);
+        let look = |piece: &Piece| desk_wear(piece, station.kind, desk.shows, potato);
         // The analyser has a dark glass, the picture on it is drawn here.
         let own = (station.kind != StationKind::Analyzer).then_some(());
         let name = own.and_then(|()| models::of_station(station.kind));
         if !shop.model(entity, name, middle, look) {
             shop.build(entity, desk_parts(station.kind, desk.shows));
+        } else if capsule_has_eyes(station.kind, desk.shows, potato) {
+            shop.capsule_eyes(entity, middle);
         }
+    }
+}
+
+/// Smooth, periodic value noise in the angular direction of the cylinder.
+fn cloud_noise(u: f32, v: f32, scale: u32, salt: u32) -> f32 {
+    let hash = |x: i32, y: i32| {
+        let n = (x.rem_euclid(scale as i32) as u32).wrapping_mul(0x9E37_79B9)
+            ^ (y as u32).wrapping_mul(0x85EB_CA6B)
+            ^ salt.wrapping_mul(0xC2B2_AE35);
+        let n = (n ^ (n >> 16)).wrapping_mul(0x7FEB_352D);
+        let n = (n ^ (n >> 15)).wrapping_mul(0x846C_A68B);
+        ((n ^ (n >> 16)) & 0xFFFF) as f32 / 65535.0
+    };
+    let x = u * scale as f32;
+    let y = v * scale as f32 * 0.76;
+    let (a, b) = (x.floor() as i32, y.floor() as i32);
+    let ease = |t: f32| t * t * (3.0 - 2.0 * t);
+    let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    let (fx, fy) = (ease(x.fract()), ease(y.fract()));
+    lerp(
+        lerp(hash(a, b), hash(a + 1, b), fx),
+        lerp(hash(a, b + 1), hash(a + 1, b + 1), fx),
+        fy,
+    )
+}
+
+/// Low-frequency suspension clouds, not a clear glass tint. The effective transmission
+/// is only 4–12%; spatially varying opacity hides the outline without a screen blur pass.
+fn capsule_cloud_pixel(u: f32, v: f32) -> [u8; 4] {
+    let drift = cloud_noise(u, v, 4, 17) * 0.24;
+    let coarse = cloud_noise(u, v + drift, 5, 31);
+    let mid = cloud_noise(u, v, 13, 61);
+    let fine = cloud_noise(u, v, 33, 97);
+    let density = (0.66 * coarse + 0.26 * mid + 0.08 * fine).clamp(0.0, 1.0);
+    let cloud = (density * 21.0).round() as u8;
+    [
+        12 + cloud,
+        22 + cloud,
+        18 + cloud,
+        (235.0 + 19.0 * density).round() as u8,
+    ]
+}
+
+fn capsule_cloud_texture() -> Image {
+    const WIDTH: u32 = 128;
+    const HEIGHT: u32 = 256;
+    let mut pixels = Vec::with_capacity((WIDTH * HEIGHT * 4) as usize);
+    for y in 0..HEIGHT {
+        for x in 0..WIDTH {
+            pixels.extend_from_slice(&capsule_cloud_pixel(
+                x as f32 / WIDTH as f32,
+                y as f32 / HEIGHT as f32,
+            ));
+        }
+    }
+    let mut image = Image::new(
+        Extent3d {
+            width: WIDTH,
+            height: HEIGHT,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        pixels,
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::default(),
+    );
+    image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+        address_mode_u: ImageAddressMode::Repeat,
+        ..ImageSamplerDescriptor::linear()
+    });
+    image
+}
+
+/// The original 16-sided cylinder has no UVs, with four unique vertices per side.
+/// Clone only the intact liquid mesh, so the shared GLB and the broken glass stay unchanged.
+fn capsule_cloud_mesh(original: &Mesh) -> Option<Mesh> {
+    let positions = original.attribute(Mesh::ATTRIBUTE_POSITION)?.as_float3()?;
+    let mut uv: Vec<[f32; 2]> = positions
+        .iter()
+        .map(|p| {
+            [
+                p[0].atan2(p[2]) / std::f32::consts::TAU + 0.5,
+                1.0 - (p[1] / 1.62).clamp(0.0, 1.0),
+            ]
+        })
+        .collect();
+    for face in uv.chunks_mut(4) {
+        let min = face.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min);
+        let max = face.iter().map(|p| p[0]).fold(f32::NEG_INFINITY, f32::max);
+        if max - min > 0.5 {
+            for p in face {
+                if p[0] > 0.5 {
+                    p[0] -= 1.0;
+                }
+            }
+        }
+    }
+    let mut mesh = original.clone();
+    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uv);
+    Some(mesh)
+}
+
+/// Material is local to the intact capsule, not shared with the broken glass or room windows.
+fn capsule_fluid() -> StandardMaterial {
+    StandardMaterial {
+        base_color: Color::srgba(1.0, 1.0, 1.0, 0.96),
+        perceptual_roughness: 1.0,
+        reflectance: 0.0,
+        alpha_mode: AlphaMode::Blend,
+        unlit: true,
+        ..default()
+    }
+}
+
+fn capsule_silhouette() -> StandardMaterial {
+    StandardMaterial {
+        // Not an ink-black cutout: the dark, near-neutral shape is submerged in dense haze.
+        base_color: Color::srgb(0.042, 0.058, 0.050),
+        unlit: true,
+        ..default()
+    }
+}
+
+fn capsule_eye_material() -> StandardMaterial {
+    StandardMaterial {
+        // Scattered light from the eyes is composited over the local suspension. The
+        // opaque body/environment still depth-test the rings and hide them from behind.
+        base_color: Color::srgba(1.0, 0.86, 0.012, 0.58),
+        emissive: LinearRgba::rgb(7.5, 5.2, 0.015),
+        alpha_mode: AlphaMode::Blend,
+        depth_bias: 0.45,
+        unlit: true,
+        perceptual_roughness: 0.65,
+        ..default()
+    }
+}
+
+/// Potato retains the previous visual, including the original transparent glass and
+/// original textured grey body. Only changing the preset redraws this one desk.
+fn desk_wear(piece: &Piece, kind: StationKind, shows: Shows, potato: bool) -> Option<Wear> {
+    let wear = shown_by(piece, shows)?;
+    if potato
+        && kind == StationKind::Capsule
+        && matches!(wear, Wear::CapsuleFluid | Wear::CapsuleSilhouette)
+    {
+        Some(Wear::AsMade)
+    } else {
+        Some(wear)
+    }
+}
+
+fn capsule_has_eyes(kind: StationKind, shows: Shows, potato: bool) -> bool {
+    kind == StationKind::Capsule && shows == Shows::Whole && !potato
+}
+
+fn desk_needs_dress(
+    dressed: bool,
+    desk_changed: bool,
+    kind: StationKind,
+    shows: Shows,
+    potato_changed: bool,
+) -> bool {
+    !dressed
+        || desk_changed
+        || (potato_changed && kind == StationKind::Capsule && shows == Shows::Whole)
+}
+
+#[derive(Component)]
+struct CapsuleEyes {
+    base: Vec3,
+    offset: Vec2,
+}
+
+const CAPSULE_GAZE_RADIUS: f32 = 5.0;
+const CAPSULE_GAZE_LIMIT: f32 = 0.026;
+
+/// Station-local coordinates: -Z is the front. Behind or far away is not an observer.
+fn nearest_capsule_observer(positions: impl IntoIterator<Item = Vec3>) -> Option<Vec3> {
+    positions
+        .into_iter()
+        .filter(|d| {
+            d.is_finite()
+                && d.z < -0.25
+                && d.length_squared() <= CAPSULE_GAZE_RADIUS * CAPSULE_GAZE_RADIUS
+                && d.x.abs() <= -d.z * 1.6 + 0.12
+        })
+        .min_by(|a, b| a.length_squared().total_cmp(&b.length_squared()))
+}
+
+/// The two rings move together, with small quick scanning fixations superimposed.
+/// Even the furthest fixation stays well inside the outline of the old head.
+fn capsule_gaze(target: Option<Vec3>, elapsed: f32) -> Vec2 {
+    let Some(target) = target else {
+        return Vec2::ZERO;
+    };
+    let depth = (-target.z).max(0.45);
+    let primary = Vec2::new(
+        (target.x / depth).atan() * 0.028,
+        (target.y / depth).atan() * 0.022,
+    );
+    let marks = [
+        Vec2::new(-0.005, 0.008),
+        Vec2::new(0.003, -0.014),
+        Vec2::new(0.006, -0.005),
+        Vec2::new(-0.004, 0.011),
+        Vec2::new(0.002, -0.009),
+        Vec2::ZERO,
+    ];
+    // Stagger the short fixations so it feels like studying a person, not a pendulum.
+    let phase = elapsed.rem_euclid(2.83);
+    let i = [0.43, 0.96, 1.36, 1.92, 2.37]
+        .iter()
+        .take_while(|&&at| phase >= at)
+        .count();
+    (primary + marks[i]).clamp_length_max(CAPSULE_GAZE_LIMIT)
+}
+
+fn track_capsule_eyes(
+    time: Res<Time>,
+    parents: Query<&Transform, Without<CapsuleEyes>>,
+    bodies: Query<
+        (&Position, Option<&Stance>),
+        (With<Character>, Or<(With<Predicted>, With<Interpolated>)>),
+    >,
+    mut eyes: Query<(&ChildOf, &mut CapsuleEyes, &mut Transform)>,
+) {
+    for (parent, mut gaze, mut transform) in &mut eyes {
+        let Ok(frame) = parents.get(parent.parent()) else {
+            continue;
+        };
+        let local =
+            |position: Vec3| frame.rotation.inverse() * (position - frame.translation) - gaze.base;
+        let target = nearest_capsule_observer(
+            bodies
+                .iter()
+                .filter(|(_, stance)| !stance.is_some_and(|s| s.down))
+                .map(|(position, _)| local(position.0 + Vec3::Y * (EYE_HEIGHT - HEIGHT / 2.0))),
+        );
+        let wished = capsule_gaze(target, time.elapsed_secs());
+        let blend = 1.0 - (-time.delta_secs() * 12.0).exp();
+        gaze.offset = gaze
+            .offset
+            .lerp(wished, blend)
+            .clamp_length_max(CAPSULE_GAZE_LIMIT);
+        transform.translation = gaze.base + gaze.offset.extend(0.0);
     }
 }
 
@@ -1536,6 +1885,176 @@ mod tests {
         assert!(seen("mark", Shows::Dial { at: 1, mark: 2 }));
         // To the right is clockwise for whoever stands in front.
         assert!(dialled(0) > 0.0 && dialled(DIAL / 2) == 0.0 && dialled(DIAL - 1) < 0.0);
+    }
+
+    #[test]
+    fn intact_capsule_uses_dark_fluid_and_eyes_but_broken_capsule_does_not() {
+        let p = |name| Piece {
+            node: String::from(name),
+            paint: "atlas".into(),
+            at: default(),
+            mesh: default(),
+            material: default(),
+        };
+        assert!(matches!(
+            shown_by(&p("whole_glass"), Shows::Whole),
+            Some(Wear::CapsuleFluid)
+        ));
+        assert!(matches!(
+            shown_by(&p("whole_body"), Shows::Whole),
+            Some(Wear::CapsuleSilhouette)
+        ));
+        assert!(shown_by(&p("whole_glass"), Shows::Broken).is_none());
+        assert!(shown_by(&p("whole_body"), Shows::Broken).is_none());
+        assert!(matches!(
+            shown_by(&p("broken_glass"), Shows::Broken),
+            Some(Wear::AsMade)
+        ));
+        assert!(capsule_has_eyes(StationKind::Capsule, Shows::Whole, false));
+        assert!(!capsule_has_eyes(
+            StationKind::Capsule,
+            Shows::Broken,
+            false
+        ));
+        assert!(!capsule_has_eyes(
+            StationKind::Generator,
+            Shows::Whole,
+            false
+        ));
+        let fluid = capsule_fluid();
+        assert_eq!(fluid.alpha_mode, AlphaMode::Blend);
+        assert!(fluid.base_color.to_srgba().alpha > 0.95);
+        let mut min_alpha = 255;
+        let mut max_alpha = 0;
+        for x in 0..32 {
+            for y in 0..64 {
+                let pixel = capsule_cloud_pixel(x as f32 / 32.0, y as f32 / 64.0);
+                min_alpha = min_alpha.min(pixel[3]);
+                max_alpha = max_alpha.max(pixel[3]);
+                assert!(pixel[1] < 48);
+                assert!(pixel[3] >= 235);
+            }
+        }
+        assert!(max_alpha > min_alpha + 5);
+        assert_eq!(capsule_cloud_pixel(0.0, 0.4), capsule_cloud_pixel(1.0, 0.4));
+        let body = capsule_silhouette();
+        assert!(body.unlit && body.base_color_texture.is_none());
+        assert!(capsule_eye_material().emissive.red > 5.0);
+        assert!(capsule_eye_material().depth_bias > 0.0);
+        assert_eq!(capsule_eye_material().alpha_mode, AlphaMode::Blend);
+    }
+
+    #[test]
+    fn potato_capsule_restores_original_glass_and_body_and_switches_live() {
+        let p = |name| Piece {
+            node: String::from(name),
+            paint: "atlas".into(),
+            at: default(),
+            mesh: default(),
+            material: default(),
+        };
+        for name in ["whole_glass", "whole_body"] {
+            assert!(matches!(
+                desk_wear(&p(name), StationKind::Capsule, Shows::Whole, true),
+                Some(Wear::AsMade)
+            ));
+            assert!(desk_wear(&p(name), StationKind::Capsule, Shows::Broken, true).is_none());
+        }
+        for potato in [true, false] {
+            assert!(matches!(
+                desk_wear(
+                    &p("broken_glass"),
+                    StationKind::Capsule,
+                    Shows::Broken,
+                    potato
+                ),
+                Some(Wear::AsMade)
+            ));
+        }
+        assert!(!capsule_has_eyes(StationKind::Capsule, Shows::Whole, true));
+        assert!(capsule_has_eyes(StationKind::Capsule, Shows::Whole, false));
+        assert!(matches!(
+            desk_wear(&p("whole_glass"), StationKind::Capsule, Shows::Whole, false),
+            Some(Wear::CapsuleFluid)
+        ));
+        assert!(matches!(
+            desk_wear(&p("whole_body"), StationKind::Capsule, Shows::Whole, false),
+            Some(Wear::CapsuleSilhouette)
+        ));
+        assert!(desk_needs_dress(
+            true,
+            false,
+            StationKind::Capsule,
+            Shows::Whole,
+            true
+        ));
+        assert!(!desk_needs_dress(
+            true,
+            false,
+            StationKind::Capsule,
+            Shows::Whole,
+            false
+        ));
+        assert!(!desk_needs_dress(
+            true,
+            false,
+            StationKind::Capsule,
+            Shows::Broken,
+            true
+        ));
+        assert!(!desk_needs_dress(
+            true,
+            false,
+            StationKind::Generator,
+            Shows::Idle,
+            true
+        ));
+        assert!(desk_needs_dress(
+            false,
+            false,
+            StationKind::Capsule,
+            Shows::Whole,
+            false
+        ));
+        assert!(desk_needs_dress(
+            true,
+            true,
+            StationKind::Capsule,
+            Shows::Broken,
+            false
+        ));
+    }
+
+    #[test]
+    fn capsule_eyes_follow_nearest_front_observer_without_leaving_face() {
+        let near = Vec3::new(0.8, -0.2, -1.6);
+        assert_eq!(
+            nearest_capsule_observer([
+                Vec3::new(0.0, 0.0, 0.5),
+                Vec3::new(7.0, 0.0, -0.1),
+                Vec3::new(0.0, 0.0, -4.5),
+                near
+            ]),
+            Some(near)
+        );
+        assert_eq!(
+            nearest_capsule_observer([Vec3::Z, Vec3::new(0.0, 0.0, -8.0)]),
+            None
+        );
+        let right = capsule_gaze(Some(Vec3::new(1.0, 0.0, -1.0)), 0.0);
+        let left = capsule_gaze(Some(Vec3::new(-1.0, 0.0, -1.0)), 0.0);
+        assert!(right.x > 0.0 && left.x < 0.0);
+        assert_ne!(capsule_gaze(Some(near), 0.0), capsule_gaze(Some(near), 0.5));
+        for n in 0..200 {
+            let at = n as f32 * 0.071;
+            for x in [-5.0, 0.0, 5.0] {
+                assert!(
+                    capsule_gaze(Some(Vec3::new(x, -2.0, -0.5)), at).length()
+                        <= CAPSULE_GAZE_LIMIT + 1e-6
+                );
+            }
+        }
+        assert_eq!(capsule_gaze(None, 1.0), Vec2::ZERO);
     }
 
     #[test]

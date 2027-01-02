@@ -27,7 +27,7 @@ macro_rules! files {
     };
 }
 
-const FILES: [(&str, &str, &[u8]); 91] = files! {
+const FILES: [(&str, &str, &[u8]); 93] = files! {
     "generator_room": "prp_generator" "prp_electrical_panel" "itm_fuel_canister";
     "delivery": "itm_package" "prp_shelf_metal" "prp_drop_zone";
     "sorting": "prp_medicine_shelf" "prp_sorting_table" "prp_sorting_bin" "itm_medicine_vial";
@@ -35,11 +35,11 @@ const FILES: [(&str, &str, &[u8]); 91] = files! {
     "week": "prp_capsule" "prp_radio_desk" "prp_mix_table";
     "serum": "prp_serum_rack" "prp_centrifuge" "prp_injector_stand" "itm_injector";
     "laboratory": "prp_analyzer" "prp_lab_table";
-    "furniture_a": "fur_bunk" "fur_lockers" "fur_mess_table" "fur_sofa" "fur_vending" "fur_kitchen" "fur_desk" "fur_cabinet" "fur_med_bed" "fur_suit_rack";
+    "furniture_a": "fur_bunk" "fur_lockers" "fur_mess_table" "fur_sofa" "fur_vending" "fur_kitchen" "fur_desk" "fur_cabinet" "fur_med_bed" "fur_suit_rack" "fur_suit_rack_potato";
     "furniture_b": "fur_barrels" "fur_crates" "fur_crate_island" "fur_workbench" "fur_server" "fur_monitor_wall" "fur_gas" "fur_tank" "fur_lab_bench" "fur_lab_island" "fur_fume_hood";
     "fixtures": "fix_lamp" "fix_extinguisher" "fix_fuse_box" "fix_vent" "fix_poster_a" "fix_poster_b" "fix_hose";
     "wall_pipes": "pip_riser_a" "pip_riser_b" "pip_valves" "pip_cables" "pip_duct" "pip_radiator" "pip_gauges" "pip_alarm" "pip_shelf" "flo_grate" "flo_cables" "flo_drain" "cei_duct";
-    "room_details": "wal_whiteboard" "wal_med_cabinet" "wal_eye_chart" "wal_xray" "wal_tv" "wal_darts" "wal_coats" "wal_tools" "wal_keys" "wal_speaker" "wal_rules" "wal_samples" "flo_papers" "cei_fan";
+    "room_details": "wal_whiteboard" "wal_med_cabinet" "wal_eye_chart" "wal_xray" "wal_tv" "wal_darts" "wal_coats" "wal_coats_potato" "wal_tools" "wal_keys" "wal_speaker" "wal_rules" "wal_samples" "flo_papers" "cei_fan";
     "doors": "dor_exit" "dor_room" "dor_section" "dor_toilet";
     "signs": "env_sign_main_exit" "env_sign_main_laboratory" "env_sign_main_laboratory_storage"
         "env_sign_barracks" "env_sign_medical_office" "env_sign_containment" "env_sign_warehouse"
@@ -150,9 +150,71 @@ pub struct Models {
     ready: HashMap<&'static str, Vec<Piece>>,
 }
 
+/// Only these clothing props have an original, cheaper mesh in Potato.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClothingDetail {
+    Detailed,
+    Potato,
+}
+
+impl ClothingDetail {
+    pub fn visibility(self, potato: bool) -> Visibility {
+        if (self == Self::Potato) == potato {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        }
+    }
+}
+
+fn potato_clothing(name: &str) -> Option<&'static str> {
+    match name {
+        "fur_suit_rack" => Some("fur_suit_rack_potato"),
+        "wal_coats" => Some("wal_coats_potato"),
+        _ => None,
+    }
+}
+
 impl Models {
     pub fn get(&self, name: &str) -> Option<&[Piece]> {
         self.ready.get(name).map(Vec::as_slice)
+    }
+
+    /// Keep a normal fallback if either variant failed to load; otherwise expose both
+    /// variants with complementary visibility. The same parent keeps portal culling intact.
+    pub fn visual_pieces<'a>(
+        &'a self,
+        name: &str,
+    ) -> Option<impl Iterator<Item = (&'a Piece, Option<ClothingDetail>)> + use<'a>> {
+        let detailed = self.get(name);
+        let potato = potato_clothing(name).and_then(|name| self.get(name));
+        let primary = detailed.or(potato)?;
+        let alternate = if detailed.is_some() {
+            potato.unwrap_or_default()
+        } else {
+            &[]
+        };
+        let swap = !alternate.is_empty();
+        Some(
+            primary
+                .iter()
+                .map(move |piece| (piece, swap.then_some(ClothingDetail::Detailed)))
+                .chain(
+                    alternate
+                        .iter()
+                        .map(|piece| (piece, Some(ClothingDetail::Potato))),
+                ),
+        )
+    }
+}
+
+fn apply_clothing_detail(
+    settings: Option<Res<super::graphics::GraphicsSettings>>,
+    mut pieces: Query<(&ClothingDetail, &mut Visibility)>,
+) {
+    let potato = settings.as_ref().is_some_and(|settings| settings.potato);
+    for (detail, mut visible) in &mut pieces {
+        visible.set_if_neq(detail.visibility(potato));
     }
 }
 
@@ -166,7 +228,12 @@ pub struct ModelsPlugin;
 impl Plugin for ModelsPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Models>()
-            .add_systems(Update, unpack.run_if(not(settled)));
+            .add_systems(Update, unpack.run_if(not(settled)))
+            .add_systems(
+                PostUpdate,
+                apply_clothing_detail
+                    .before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate),
+            );
         // Measurement runs can draw the shapes of stage 5 instead, to compare.
         if doppely::perf::enabled() && std::env::args_os().any(|arg| arg == "--perf-shapes") {
             return;
@@ -394,6 +461,72 @@ mod tests {
         }
         for id in room::EXIT..=room::RECREATION {
             assert!(models.get(of_sign(id).unwrap()).is_some());
+        }
+    }
+
+    #[test]
+    fn original_clothing_meshes_are_cheaper_and_switch_immediately() {
+        let mut app = loaded();
+        let models = app.world().resource::<Models>();
+        let meshes = app.world().resource::<Assets<Mesh>>();
+        for name in ["fur_suit_rack", "wal_coats"] {
+            let triangles = |pieces: &[Piece]| -> usize {
+                pieces
+                    .iter()
+                    .map(|piece| {
+                        let mesh = meshes.get(&piece.mesh).unwrap();
+                        mesh.indices()
+                            .map_or_else(|| mesh.count_vertices(), |i| i.len())
+                            / 3
+                    })
+                    .sum()
+            };
+            let old = potato_clothing(name).unwrap();
+            let detailed = triangles(models.get(name).unwrap());
+            let potato = triangles(models.get(old).unwrap());
+            assert!(potato < detailed, "{name}: {potato} vs {detailed}");
+            let pieces = models.visual_pieces(name).unwrap().collect::<Vec<_>>();
+            assert!(
+                pieces
+                    .iter()
+                    .any(|(_, detail)| *detail == Some(ClothingDetail::Detailed))
+            );
+            assert!(
+                pieces
+                    .iter()
+                    .any(|(_, detail)| *detail == Some(ClothingDetail::Potato))
+            );
+            assert!(pieces.iter().all(|(_, detail)| detail.is_some()));
+            println!("{name}: {detailed} -> {potato} triangles");
+        }
+        assert!(
+            models
+                .visual_pieces("fur_bunk")
+                .unwrap()
+                .all(|(_, detail)| detail.is_none())
+        );
+        let detailed = app
+            .world_mut()
+            .spawn((ClothingDetail::Detailed, Visibility::Inherited))
+            .id();
+        let potato = app
+            .world_mut()
+            .spawn((ClothingDetail::Potato, Visibility::Hidden))
+            .id();
+        app.insert_resource(super::super::graphics::GraphicsSettings::default());
+        for enabled in [false, true, false] {
+            app.world_mut()
+                .resource_mut::<super::super::graphics::GraphicsSettings>()
+                .potato = enabled;
+            app.update();
+            assert_eq!(
+                app.world().get::<Visibility>(detailed),
+                Some(&ClothingDetail::Detailed.visibility(enabled))
+            );
+            assert_eq!(
+                app.world().get::<Visibility>(potato),
+                Some(&ClothingDetail::Potato.visibility(enabled))
+            );
         }
     }
 

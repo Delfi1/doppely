@@ -5527,7 +5527,7 @@ dependencies = [
 
 [[package]]
 name = "doppely"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "avian3d",
  "bevy",
